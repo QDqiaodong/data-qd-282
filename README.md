@@ -4,7 +4,7 @@
 
 `Releases.read` applies the policy supplied to that reader to the stored artifact and evidence before returning its revision and bytes. An operator can reopen with revised policy and immediately stop a reader from distributing artifacts supported by revoked signers. An admitted artifact is limited to 1 MiB. Each reader owns its policy snapshot. Coordinating rollout to multiple readers is the application's responsibility. HMAC proofs are for a trusted symmetric-key deployment where the verifier holds signing keys. There is no third-party nonrepudiation. The demo uses synthetic bytes and deliberately public fixture keys in a temporary database.
 
-Python 3.9+ and its standard library for the original `publish`/`read` path; the delta entry points below were exercised on Python 3.11 with the stdlib `sqlite3` (SQLite 3.40, Linux local 4 KiB-page WAL). No packages to install.
+Python 3.9+ and its standard library for the original `publish`/`read` path; the delta entry points below were exercised on Python 3.11 with the stdlib `sqlite3` (SQLite 3.40, Linux local 4 KiB-page WAL). The `read_batch` batch entry targets and was acceptance-tested on Python 3.11+ with the same standard library and local WAL. No packages to install.
 
 ```sh
 python3 -m venv .venv
@@ -103,3 +103,128 @@ print('read back:', fresh.read(channel)[0], sha(fresh.read(channel)[1]) == sha(t
 - 验收在 Linux 本地 4 KiB 页 WAL 库上，从原版活动记录出发、首次接收前把 WAL 截断为零并让独立连接持有旧读视图到提交结束；在“确认后、失败返回/进程退出后、`before_commit` 回调中、提交成功后”采样 `WAL 字节 + 主库相对截断起点的正增长 + work_dir 普通文件逻辑字节`，1 MiB/五页场景实测峰值约 97 KiB，低于 384 KiB 上限（详见 `/workspace/verify/acceptance.py` 的运行输出）。
 - `before_commit()` 在目标字节与背书已准备、事务尚未提交、普通 `read` 仍只见旧版时调用；回调可读旧制品、抛 `OSError` 或直接结束进程，异常原样传播，回滚后旧制品与已确认页仍可用。
 - 普通 `read` 在没有 `work_dir`、不知道 `offer` 的独立新实例上即可读到差分激活后的完整活动制品；之后原 `publish` 仍可替换它，其他通道不受影响。旧格式目录（只有原版 `active` 表）可直接打开使用。
+
+## 多通道批次交付（`Releases.read_batch`）
+
+边缘部署器一次领取多个通道的活动制品作为一个部署批次。`read_batch(channels, sink, *, work_dir)` 让批次内所有通道的**修订、正文与背书来自同一个真实 SQLite 读视图**：入口在一次显式 `BEGIN` 读事务内固定快照，先按本次读取的实际字节计算 SHA-256，用本实例各通道的 `Policy` 与原有 `proof` 规则核验该视图中该通道、实际修订与摘要的存储背书，再做跨通道的全局名额分配。
+
+参数与范围：
+
+- `channels` 是 1–64 个互不相同的通道名序列；每个名字是非空 `str` 且 UTF-8 字节数 ≤ 128；传入顺序不影响结果（回执按 Python 字符串序排列）。`str`/`bytes` 不会被当作字符序列。
+- `work_dir` 是调用方提供的**已存在**本地专用目录，本次调用独占；本入口不向其中暂存正文（BLOB 按通道逐个读取、切成 ≤64 KiB 段直接交给 `sink`），成功或失败返回后该目录都没有本入口留下的普通文件。
+- 参与批次的每个 `Policy` 至多 32 个登记签名者（名字同样 ≤128 UTF-8 字节）；每条活动记录至多 32 份背书；制品沿用 `0..MAX_BYTES`（含空制品）。上述范围或通道/目录参数不合法一律 `ValueError`。
+
+全局批准规则：
+
+- 候选凭据 = 签名有效且仍在本实例 `Policy` 信任范围内的登记名；不同通道内**原始密钥字节相同即为同一凭据**（同一 HMAC 密钥在不同通道登记成不同名字，也只能占一个名额）。
+- 每个通道恰好分到其 `Policy` 阈值数量的登记名；一份凭据在整个批次至多占一个名额。通道内 `Policy` 构造已保证各登记名密钥字节互不相同。
+- 存在多个可行完整分配时，把各通道升序 `signers` 元组按回执通道顺序组成嵌套元组，取**字典序最小**者（逐位置“取仍能完成全局分配的最小名字 + 二分凭据最大流可行性”）。
+- 成功回执为 `((channel, revision, digest, size, signers), ...)`；`signers` 是该通道分到的登记名升序元组；同一个回执对象既返回又传给 `sink.commit(receipt)`。只有实际验证成功的承诺进入回执。
+
+新增异常 `BatchDenied(AdmissionDenied)` 带 `reason` 与 `channel`：
+
+| reason | channel | 触发 |
+| --- | --- | --- |
+| `missing_channel` | 通道名（排序中第一个失败） | 所请求通道没有实例 `Policy`，或固定视图中没有活动制品 |
+| `insufficient_signers` | 通道名（排序中第一个失败） | 该通道有效候选凭据数小于其阈值（例如背书由另一实例的密钥签发、当前实例无法核验） |
+| `shared_credential` | `None` | 每个通道单独都满足阈值，但无法做出凭据互不重复的全局分配 |
+
+多个通道同时局部失败时，报告通道 Python 排序中第一个失败及原因。
+
+收货事务 `sink` 协议与失败边界：
+
+- `write(channel, offset, data)`：私下收取一段**非空** `bytes`，每段 ≤64 KiB；严格按回执通道顺序写入，通道内从偏移 0 连续（`offset` 等于该通道已收字节数）；空制品不调用 `write`。
+- `commit(receipt)`：一次性向部署器公开此前收取的全部字节与回执；抛异常时收货方保证尚未公开任何部分。
+- `abort()`：丢弃私下收取的全部内容；调用方保证它成功。
+- 规划/核验/全局分配失败发生在任何 `write` 之前：直接抛 `BatchDenied`/`ValueError`，不调用 `abort`、sink 无任何调用。一旦已经开始 `write` 或 `commit`，任何失败都恰好调用一次 `abort`；`write`/`commit` 抛出的异常以及 SQLite、文件系统异常原样向上传播（不包装）。成功只 `commit` 一次且不调用 `abort`。
+- 读视图在整个交付期间保持打开；**在调用 `sink.commit` 之前入口先关闭该读视图**，因此收货方可在 `commit` 内用预先准备的独立空闲连接执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并得到 `busy=0`（对照：读视图未关闭时同一回收返回 `busy=1`）。首段 `write` 回调里另一实例 `publish` 替换后续通道（保留修订名与长度、改字节并重签）不会改变本批固定快照的字节与回执摘要，而普通 `read` 此刻已读到新版本；失败后用新的空 sink 重试，读取的是重试时的目录。
+- `read_batch` 不写目录：不改活动制品、不改差分进度/背书，也不创建表或行。旧格式目录（只有原版 `active` 表、无 `active_meta` 行）与经 `activate_delta` 激活的记录都可直接入批。
+- 流式 + 单通道 1 MiB 瞬时驻留使进程高水位 RSS 增量远低于 16 MiB：`/workspace/verify/acceptance_batch.py` 用 48 个各 1 MiB 通道（首段回调替换末尾通道）实测 ru_maxrss/VmHWM 增量约 3–5 MiB，768 个 64 KiB 段逐段增量哈希与计数全部对账，commit 内回收 `busy=0`，`work_dir` 回调采样峰值与结束后均为 0 普通文件。
+
+### 最小可运行例子（收货方暂存 / 成功公开 / 拒绝丢弃）
+
+把下面脚本存为含 `admission.py` 的目录下的 `batch_min.py`（仓库内的 `batch_example.py` 是覆盖成功、`shared_credential`、`write` 失败 abort 三条路径的完整版本，`python3 -B batch_example.py`）：
+
+```python
+import hashlib, tempfile
+from pathlib import Path
+from admission import BatchDenied, Policy, Releases, proof
+
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+root = Path(tempfile.mkdtemp(prefix='batch-min-'))
+db, work = root / 'catalog.db', root / 'work'
+work.mkdir()
+K_SAFE, K_SHARED, K_OTHER = b'S' * 32, b'X' * 32, b'C' * 32
+
+# alpha 有两个签署名：a-safe 用独立密钥，a-shared 与 beta 的 b-shared 同密钥。
+policies = {
+    'alpha': Policy({'a-safe': K_SAFE, 'a-shared': K_SHARED}, 1),
+    'beta':  Policy({'b-shared': K_SHARED}, 1),
+}
+rel = Releases(db, policies)
+a_data, b_data = b'alpha payload' * 100, b'beta payload' * 100
+(root / 'a.bin').write_bytes(a_data); (root / 'b.bin').write_bytes(b_data)
+rel.publish('alpha', 'v1', root / 'a.bin', {
+    'a-safe': proof(K_SAFE, 'alpha', 'v1', sha(a_data)),
+    'a-shared': proof(K_SHARED, 'alpha', 'v1', sha(a_data))})
+rel.publish('beta', 'v1', root / 'b.bin',
+            {'b-shared': proof(K_SHARED, 'beta', 'v1', sha(b_data))})
+
+class SpoolSink:
+    """收货事务：分段写入自己的私有暂存文件并增量哈希；commit 才公开。"""
+    def __init__(self, private):
+        self.spool = Path(private) / 'spool'; self.delivered = Path(private) / 'delivered'
+        self.spool.mkdir(parents=True); self.delivered.mkdir(parents=True)
+        self.handles, self.hashers, self.counts = {}, {}, {}
+        self.aborts = 0
+    def write(self, channel, offset, data):
+        assert data and len(data) <= 64 * 1024
+        if channel not in self.handles:
+            h = (self.spool / f'{channel}.part').open('w+b')
+            self.handles[channel] = h; self.hashers[channel] = hashlib.sha256(); self.counts[channel] = 0
+        h = self.handles[channel]; h.seek(offset); h.write(data)
+        self.hashers[channel].update(data); self.counts[channel] += len(data)
+    def commit(self, receipt):
+        for ch, rev, digest, size, _signers in receipt:   # 一次性校验并公开
+            assert self.counts[ch] == size and self.hashers[ch].hexdigest() == digest
+            h = self.handles.pop(ch); h.flush(); h.close()
+            (self.delivered / f'{ch}-{rev}.bin').write_bytes((self.spool / f'{ch}.part').read_bytes())
+            (self.spool / f'{ch}.part').unlink()
+        print('committed:', [(r[0], r[4]) for r in receipt])
+    def abort(self):                                         # 丢弃全部私下内容
+        self.aborts += 1
+        for h in self.handles.values(): h.close()
+        self.handles.clear()
+        for p in self.spool.glob('*.part'): p.unlink()
+
+sink = SpoolSink(root / 'receiver')
+receipt = rel.read_batch(['beta', 'alpha'], sink, work_dir=work)   # 乱序无妨
+print('receipt:', receipt)
+assert receipt[0][4] == ('a-safe',) and receipt[1][4] == ('b-shared',)  # a-shared 会抢走 beta 的唯一凭据
+assert (sink.delivered / 'alpha-v1.bin').read_bytes() == a_data
+
+# 再加一个唯一凭据也等于 K_SHARED 的 gamma：beta 与 gamma 无法同时占名额。
+g_data = b'gamma'; (root / 'g.bin').write_bytes(g_data)
+policies['gamma'] = Policy({'g-alias': K_SHARED}, 1)
+rel2 = Releases(db, policies)
+rel2.publish('gamma', 'v1', root / 'g.bin',
+             {'g-alias': proof(K_SHARED, 'gamma', 'v1', sha(g_data))})
+denied = SpoolSink(root / 'receiver-denied')
+try:
+    rel2.read_batch(['alpha', 'beta', 'gamma'], denied, work_dir=work)
+except BatchDenied as e:
+    print('denied:', e.reason, e.channel)          # shared_credential None
+    assert e.reason == 'shared_credential' and e.channel is None
+assert denied.aborts == 0 and not list(denied.spool.glob('*.part'))  # 分配失败在 write 之前
+```
+
+运行与回归：
+
+```sh
+python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个，共 33 个
+python3 -B demo.py
+python3 -B delta_example.py
+python3 -B batch_example.py
+python3 -I /workspace/verify/acceptance_batch.py  # 任务书三场景实跑与 RSS 测量
+```
