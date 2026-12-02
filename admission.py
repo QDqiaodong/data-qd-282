@@ -24,6 +24,13 @@ MAX_BATCH_CHANNELS = 64
 BATCH_WRITE_CHUNK = 64 * 1024
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 
+# Quota rollback retention points.  A catalog holds at most this many points;
+# each point covers 1..16 channels and every retained artifact is stored as
+# whole 4 KiB pages on the caller's dedicated paged media (one media slot per
+# page, never shared between points).
+MAX_POINTS = 128
+MAX_ROLLBACK_CHANNELS = 16
+
 # Online recovery material.  A recovery group is exactly 8 body pages (32 KiB)
 # and is protected by 2 parity pages; the resulting (10, 8) Reed-Solomon code
 # over GF(256) recovers any two erased shares.  The capture entry only accepts
@@ -107,6 +114,36 @@ class RecoveryDenied(AdmissionDenied):
         super().__init__(reason)
         self.reason = reason
         self.channel = channel
+
+
+class RollbackDenied(AdmissionDenied):
+    """A retention point could not be created, dropped or restored.
+
+    ``reason`` is one of:
+
+    * ``missing_channel`` -- a requested channel has no instance Policy or no
+      active artifact in the pinned read view (capture/restore), or the
+      restore instance lacks a Policy for a point channel.
+    * ``point_exists`` -- a point with that name already exists; same-name
+      overwrites are never allowed.
+    * ``no_capacity`` -- the 128-point catalog limit is reached or fewer free
+      media slots remain than the new point needs (fragmented free slots are
+      fine; existing points are kept).
+    * ``missing_point`` -- the named retention point does not exist.
+    * ``members_mismatch`` -- the restore ``expected`` channel set differs
+      from the point's complete channel set.
+    * ``stale_active`` -- the active revision or actual body digest of a
+      pinned channel differs from the operator-confirmed ``expected``
+      identity (raised before media access, or again at the commit boundary).
+    * ``archive_mismatch`` -- a retained media page is missing, wrongly sized
+      or fails its recorded per-page/full-body digest check.
+    * ``policy_rejected`` -- this instance's channel Policy refuses the
+      retained endorsements under the original ``proof`` rule.
+    """
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def proof(key, channel, revision, digest):
@@ -628,6 +665,26 @@ class Releases:
                        'channel TEXT NOT NULL, offer_id TEXT NOT NULL, '
                        'page_no INTEGER NOT NULL, digest TEXT NOT NULL, '
                        'PRIMARY KEY (channel, offer_id, page_no))')
+            # Quota rollback retention points.  Only metadata lives here: the
+            # retained body pages are stored exclusively on the caller's
+            # dedicated paged media, one whole 4 KiB page per media slot.
+            # ``retain_pages`` is the authoritative slot allocation: every
+            # slot it names belongs to a committed point, so every other
+            # media slot is free (including slots a crashed capture reached
+            # before its metadata transaction committed).
+            db.execute('CREATE TABLE IF NOT EXISTS retain_points ('
+                       'point TEXT PRIMARY KEY)')
+            db.execute('CREATE TABLE IF NOT EXISTS retain_channels ('
+                       'point TEXT NOT NULL, channel TEXT NOT NULL, '
+                       'ordinal INTEGER NOT NULL, revision TEXT NOT NULL, '
+                       'digest TEXT NOT NULL, size INTEGER NOT NULL, '
+                       'proofs TEXT NOT NULL, '
+                       'PRIMARY KEY (point, channel))')
+            db.execute('CREATE TABLE IF NOT EXISTS retain_pages ('
+                       'point TEXT NOT NULL, channel TEXT NOT NULL, '
+                       'page_no INTEGER NOT NULL, slot INTEGER NOT NULL, '
+                       'digest TEXT NOT NULL, '
+                       'PRIMARY KEY (point, channel, page_no))')
 
     def _connect(self, timeout=2):
         return sqlite3.connect(self.database, timeout=timeout)
@@ -665,6 +722,384 @@ class Releases:
         revision, data, evidence = current
         policy.verify(channel, revision, data, json.loads(evidence))
         return revision, data
+
+    # ------------------------------------------------------------------
+    # Quota rollback retention points on dedicated paged media
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_point_channels(channels):
+        if isinstance(channels, (str, bytes)):
+            raise ValueError('channels must be a sequence of channel name strings')
+        try:
+            names = list(channels)
+        except TypeError as exc:
+            raise ValueError('channels must be a sequence of channel name strings') from exc
+        if not 1 <= len(names) <= MAX_ROLLBACK_CHANNELS:
+            raise ValueError(
+                f'channels must contain 1 to {MAX_ROLLBACK_CHANNELS} distinct names')
+        normalized = []
+        seen = set()
+        for name in names:
+            _check_text(name, 'channel')
+            if name in seen:
+                raise ValueError(f'duplicate channel name: {name!r}')
+            seen.add(name)
+            normalized.append(name)
+        return normalized
+
+    @staticmethod
+    def _validate_expected(expected):
+        if not isinstance(expected, dict) or not 1 <= len(expected) <= MAX_ROLLBACK_CHANNELS:
+            raise ValueError(
+                f'expected must map 1 to {MAX_ROLLBACK_CHANNELS} channels to '
+                '(revision, digest) pairs')
+        normalized = {}
+        seen = set()
+        for channel, identity in expected.items():
+            _check_text(channel, 'channel')
+            if channel in seen:
+                raise ValueError(f'duplicate channel in expected: {channel!r}')
+            seen.add(channel)
+            if (not isinstance(identity, tuple) or len(identity) != 2):
+                raise ValueError(
+                    f'expected[{channel!r}] must be a (revision, digest) tuple')
+            revision, digest = identity
+            if not isinstance(revision, str) or not revision:
+                raise ValueError('expected revision must be a nonempty string')
+            _check_hex64(digest, 'expected digest')
+            normalized[channel] = (revision, digest)
+        return normalized
+
+    @staticmethod
+    def _check_media(media):
+        slots = getattr(media, 'slots', None)
+        if (type(slots) is not int or not 8 <= slots <= 4096
+                or not callable(getattr(media, 'read', None))
+                or not callable(getattr(media, 'write', None))):
+            raise ValueError(
+                'media must expose integer slots (8..4096), read(slot) and write(slot, data)')
+        return slots
+
+    @staticmethod
+    def _load_retained_evidence(proofs_json, channel):
+        try:
+            evidence = json.loads(proofs_json)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f'stored endorsements for channel {channel!r} are invalid JSON') from exc
+        if not isinstance(evidence, dict) or len(evidence) > MAX_SIGNERS:
+            raise ValueError(
+                f'channel {channel!r} may carry at most {MAX_SIGNERS} endorsements')
+        normalized = {}
+        for name, tag in evidence.items():
+            _check_text(name, 'attestations signer name')
+            _check_hex64(tag, f'attestations[{name!r}]')
+            normalized[name] = tag
+        return normalized
+
+    def retain_point(self, point, channels, media):
+        """Capture a rollback retention point for ``channels`` on ``media``.
+
+        Every channel's revision, actual body and endorsements come from one
+        pinned SQLite read view and are verified with this instance's channel
+        ``Policy`` before anything is written.  Each body page is persisted
+        with exactly one durable whole-slot ``media.write``; metadata is
+        committed to SQLite only after every page write returned, so an
+        interrupted capture leaves no visible point and consumes no capacity
+        on reopen (its orphaned media slots are simply treated as free).
+        Returns the sorted receipt tuple
+        ``((channel, revision, digest, size), ...)``.
+        """
+        _check_text(point, 'point')
+        names = self._validate_point_channels(channels)
+        ordered = sorted(names)
+        slot_count = self._check_media(media)
+
+        view = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        captured = []
+        try:
+            view.execute('BEGIN')
+            for channel in ordered:
+                policy = self._policies.get(channel)
+                if policy is None:
+                    raise RollbackDenied('missing_channel')
+                current = self._current_identity(view, channel)
+                if current is None:
+                    raise RollbackDenied('missing_channel')
+                revision, data, proofs_json = current
+                _check_text(revision, 'revision')
+                size = len(data)
+                if (type(size) is not int or size <= 0 or size > MAX_BYTES
+                        or size % PAGE_SIZE != 0):
+                    raise ValueError(
+                        f'artifact for channel {channel!r} must be a positive '
+                        f'multiple of {PAGE_SIZE} no larger than {MAX_BYTES}')
+                evidence = self._load_retained_evidence(proofs_json, channel)
+                try:
+                    policy.verify(channel, revision, data, evidence)
+                except AdmissionDenied as exc:
+                    raise RollbackDenied('policy_rejected') from exc
+                digest = hashlib.sha256(data).hexdigest()
+                pages = [
+                    data[offset:offset + PAGE_SIZE]
+                    for offset in range(0, size, PAGE_SIZE)]
+                captured.append({
+                    'channel': channel,
+                    'revision': revision,
+                    'data': data,
+                    'evidence': evidence,
+                    'digest': digest,
+                    'size': size,
+                    'pages': pages,
+                })
+        finally:
+            view.close()
+
+        # Capacity and name checks use one short catalog transaction; the
+        # expensive durable page writes happen outside any SQLite write
+        # transaction so ordinary publish traffic never blocks on the media.
+        commit_db = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            commit_db.execute('BEGIN IMMEDIATE')
+            if commit_db.execute(
+                    'SELECT 1 FROM retain_points WHERE point=?', (point,)).fetchone():
+                raise RollbackDenied('point_exists')
+            point_count = commit_db.execute(
+                'SELECT COUNT(*) FROM retain_points').fetchone()[0]
+            if point_count >= MAX_POINTS:
+                raise RollbackDenied('no_capacity')
+            used = {
+                row[0] for row in commit_db.execute(
+                    'SELECT slot FROM retain_pages')}
+            needed = sum(len(item['pages']) for item in captured)
+            free_slots = [slot for slot in range(slot_count) if slot not in used]
+            if len(free_slots) < needed:
+                raise RollbackDenied('no_capacity')
+            chosen = free_slots[:needed]
+            commit_db.rollback()
+        except BaseException:
+            try:
+                commit_db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            commit_db.close()
+
+        # One durable whole-slot write per body page.  A failure here reaches
+        # no metadata commit: the point stays invisible and these slots are
+        # reclaimed as free on the next capacity check (or on reopen).
+        layout = []
+        cursor = 0
+        for item in captured:
+            channel = item['channel']
+            for page_no, page in enumerate(item['pages']):
+                if len(page) != PAGE_SIZE:
+                    raise ValueError('retained body page must be exactly 4096 bytes')
+                slot = chosen[cursor]
+                cursor += 1
+                media.write(slot, page)
+                layout.append((channel, page_no, slot,
+                               hashlib.sha256(page).hexdigest()))
+
+        metadata_db = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            metadata_db.execute('BEGIN IMMEDIATE')
+            # Re-check the cheap invariants: callers serialize the retention
+            # interfaces, but a duplicate name must never be overwritten.
+            if metadata_db.execute(
+                    'SELECT 1 FROM retain_points WHERE point=?', (point,)).fetchone():
+                raise RollbackDenied('point_exists')
+            if metadata_db.execute(
+                    'SELECT COUNT(*) FROM retain_points').fetchone()[0] >= MAX_POINTS:
+                raise RollbackDenied('no_capacity')
+            metadata_db.execute(
+                'INSERT INTO retain_points (point) VALUES (?)', (point,))
+            for ordinal, item in enumerate(captured):
+                metadata_db.execute(
+                    'INSERT INTO retain_channels '
+                    '(point, channel, ordinal, revision, digest, size, proofs) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (point, item['channel'], ordinal, item['revision'],
+                     item['digest'], item['size'],
+                     json.dumps(item['evidence'], sort_keys=True,
+                                separators=(',', ':'))))
+            for channel, page_no, slot, page_digest in layout:
+                metadata_db.execute(
+                    'INSERT INTO retain_pages '
+                    '(point, channel, page_no, slot, digest) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (point, channel, page_no, slot, page_digest))
+            metadata_db.commit()
+        except BaseException:
+            try:
+                metadata_db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            metadata_db.close()
+
+        return tuple(
+            (item['channel'], item['revision'], item['digest'], item['size'])
+            for item in captured)
+
+    def drop_point(self, point, media=None):
+        """Release all capacity held by one retention point.
+
+        Only the SQLite catalog is touched: the media needs no online access,
+        and the active catalog is never modified.  Returns ``True`` when the
+        point existed, ``False`` otherwise.
+        """
+        _check_text(point, 'point')
+        with closing(self._connect(timeout=30)) as db, db:
+            existing = db.execute(
+                'SELECT 1 FROM retain_points WHERE point=?', (point,)).fetchone()
+            if existing is None:
+                return False
+            db.execute('DELETE FROM retain_pages WHERE point=?', (point,))
+            db.execute('DELETE FROM retain_channels WHERE point=?', (point,))
+            db.execute('DELETE FROM retain_points WHERE point=?', (point,))
+        return True
+
+    def restore_point(self, point, expected, media):
+        """Atomically roll the point's channels back to their retained bytes.
+
+        The operator-confirmed ``expected`` identities are checked against the
+        real active catalog before any media read and again inside the final
+        commit transaction.  Media reads happen without a SQLite write lock,
+        so an independent ``publish`` during the read phase is detected at the
+        commit boundary (``stale_active``) instead of being overwritten.  The
+        point is not consumed: a retry re-checks the freshly supplied
+        ``expected``.  Returns the same sorted receipt shape as
+        :meth:`retain_point`.
+        """
+        _check_text(point, 'point')
+        expected = self._validate_expected(expected)
+        self._check_media(media)
+
+        view = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            view.execute('BEGIN')
+            rows = view.execute(
+                'SELECT channel, ordinal, revision, digest, size, proofs '
+                'FROM retain_channels WHERE point=? ORDER BY ordinal',
+                (point,)).fetchall()
+            if not rows:
+                raise RollbackDenied('missing_point')
+            point_channels = {row[0] for row in rows}
+            if point_channels != set(expected):
+                raise RollbackDenied('members_mismatch')
+
+            entries = []
+            for channel, ordinal, revision, digest, size, proofs_json in rows:
+                policy = self._policies.get(channel)
+                if policy is None:
+                    raise RollbackDenied('missing_channel')
+                want_revision, want_digest = expected[channel]
+                current = self._current_identity(view, channel)
+                if current is None:
+                    raise RollbackDenied('stale_active')
+                active_revision, active_data, _active_proofs = current
+                if (active_revision != want_revision
+                        or hashlib.sha256(active_data).hexdigest() != want_digest):
+                    raise RollbackDenied('stale_active')
+                entries.append({
+                    'channel': channel,
+                    'ordinal': ordinal,
+                    'revision': revision,
+                    'digest': digest,
+                    'size': size,
+                    'evidence': self._load_retained_evidence(proofs_json, channel),
+                })
+
+            page_rows = view.execute(
+                'SELECT channel, page_no, slot, digest FROM retain_pages '
+                'WHERE point=? ORDER BY channel, page_no', (point,)).fetchall()
+            layout = {}
+            for channel, page_no, slot, page_digest in page_rows:
+                layout.setdefault(channel, []).append((page_no, slot, page_digest))
+        finally:
+            view.close()
+
+        # Read and verify the retained bodies with no SQLite write lock held.
+        restored = {}
+        for entry in entries:
+            channel = entry['channel']
+            size = entry['size']
+            if size <= 0 or size > MAX_BYTES or size % PAGE_SIZE != 0:
+                raise RollbackDenied('archive_mismatch')
+            pages = layout.get(channel)
+            if pages is None or len(pages) != size // PAGE_SIZE:
+                raise RollbackDenied('archive_mismatch')
+            body = bytearray()
+            for expected_page_no, (page_no, slot, page_digest) in enumerate(pages):
+                if page_no != expected_page_no:
+                    raise RollbackDenied('archive_mismatch')
+                page = media.read(slot)
+                if not isinstance(page, (bytes, bytearray)) or len(page) != PAGE_SIZE:
+                    raise RollbackDenied('archive_mismatch')
+                page = bytes(page)
+                if hashlib.sha256(page).hexdigest() != page_digest:
+                    raise RollbackDenied('archive_mismatch')
+                body.extend(page)
+            body = bytes(body)
+            if hashlib.sha256(body).hexdigest() != entry['digest']:
+                raise RollbackDenied('archive_mismatch')
+            restored[channel] = body
+
+        # Every retained body is intact; the current Policies now decide.
+        for entry in entries:
+            channel = entry['channel']
+            try:
+                self._policies[channel].verify(
+                    channel, entry['revision'], restored[channel], entry['evidence'])
+            except AdmissionDenied as exc:
+                raise RollbackDenied('policy_rejected') from exc
+
+        commit_db = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            commit_db.execute('BEGIN IMMEDIATE')
+            # Same commit boundary, whole group re-checked: any independent
+            # publish during the unlocked media-read phase wins and aborts
+            # the entire rollback.
+            for channel in sorted(expected):
+                want_revision, want_digest = expected[channel]
+                current = self._current_identity(commit_db, channel)
+                if current is None:
+                    raise RollbackDenied('stale_active')
+                active_revision, active_data, _active_proofs = current
+                if (active_revision != want_revision
+                        or hashlib.sha256(active_data).hexdigest() != want_digest):
+                    raise RollbackDenied('stale_active')
+            for entry in entries:
+                channel = entry['channel']
+                evidence_json = json.dumps(
+                    entry['evidence'], sort_keys=True, separators=(',', ':'))
+                cursor = commit_db.execute(
+                    'UPDATE active SET contents=? WHERE channel=?',
+                    (restored[channel], channel))
+                if cursor.rowcount != 1:
+                    raise RollbackDenied('stale_active')
+                commit_db.execute(
+                    'INSERT INTO active_meta (channel, revision, proofs) '
+                    'VALUES (?, ?, ?) ON CONFLICT(channel) DO UPDATE SET '
+                    'revision=excluded.revision, proofs=excluded.proofs',
+                    (channel, entry['revision'], evidence_json))
+            commit_db.commit()
+        except BaseException:
+            try:
+                commit_db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            commit_db.close()
+
+        return tuple(
+            (entry['channel'], entry['revision'], entry['digest'], entry['size'])
+            for entry in entries)
 
     # ------------------------------------------------------------------
     # Offline recovery material: capture and in-place repair

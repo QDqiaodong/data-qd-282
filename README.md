@@ -4,7 +4,7 @@
 
 `Releases.read` applies the policy supplied to that reader to the stored artifact and evidence before returning its revision and bytes. An operator can reopen with revised policy and immediately stop a reader from distributing artifacts supported by revoked signers. An admitted artifact is limited to 1 MiB. Each reader owns its policy snapshot. Coordinating rollout to multiple readers is the application's responsibility. HMAC proofs are for a trusted symmetric-key deployment where the verifier holds signing keys. There is no third-party nonrepudiation. The demo uses synthetic bytes and deliberately public fixture keys in a temporary database.
 
-Python 3.9+ and its standard library for the original `publish`/`read` path; the delta entry points below were exercised on Python 3.11 with the stdlib `sqlite3` (SQLite 3.40, Linux local 4 KiB-page WAL). The offline-recovery entries target and were acceptance-tested on Python 3.11+ with the same standard library and local WAL. The `read_batch` batch entry targets and was acceptance-tested on Python 3.11+ with the same standard library and local WAL. No packages to install.
+Python 3.9+ and its standard library for the original `publish`/`read` path; the delta entry points below were exercised on Python 3.11 with the stdlib `sqlite3` (SQLite 3.40, Linux local 4 KiB-page WAL). The offline-recovery entries target and were acceptance-tested on Python 3.11+ with the same standard library and local WAL. The `read_batch` batch entry targets and was acceptance-tested on Python 3.11+ with the same standard library and local WAL. The quota rollback retention entries (`retain_point`/`drop_point`/`restore_point`) likewise target and were acceptance-tested on Python 3.11+ with the standard library and local WAL. No packages to install.
 
 ```sh
 python3 -m venv .venv
@@ -13,6 +13,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B delta_example.py
 .venv/bin/python -B recovery_example.py
+.venv/bin/python -B rollback_example.py
 ```
 
 ```text
@@ -98,10 +99,104 @@ assert repaired.read(CHANNEL) == ('v1', data)
 
 何时应重新捕获：
 
-- 活动修订名、正文实际字节或完整背书映射任一变化（普通 `publish`、`activate_delta` 等）后，旧清单已不属于当前活动制品，修复会报 `stale_release`；此时应以当前活动制品重新 `capture_recovery`，不要用旧恢复页覆盖。
+- 活动修订名、活动正文实际字节或完整背书映射任一变化（普通 `publish`、`activate_delta` 等）后，旧清单已不属于当前活动制品，修复会报 `stale_release`；此时应以当前活动制品重新 `capture_recovery`，不要用旧恢复页覆盖。
 - 冷存储中同组恢复页已缺失或损坏到无法在两次读取内凑齐所需页数时，重新制备（或从备份恢复冷存储）后再修复。
 - 修复成功后无需重新捕获即可重试；对已完好制品再次 `repair_active` 不访问冷存储、不写入。
 
+## 定额回滚保留点（`retain_point` / `drop_point` / `restore_point`）
+
+边缘节点发布错误版本时，值班人员需要把一组相关通道一起切回发布前保存的版本。节点上有一块调用方自持的专用分页介质，只提供固定数量的 4 KiB 槽（整数属性 `slots`，8..4096）以及 `read(slot) -> bytes`、`write(slot, data)`。三个新接口串行使用，普通 `publish`/`read` 可由其他 `Releases` 实例并发进行（包括在介质回调里完成）。
+
+介质的耐久责任完全在调用方：每次 `write` 恰好一页，返回前该次写入必须已持久且整槽生效；失败的写抛 `OSError` 且不得改变该槽；进程可能在任意一次持久写之后退出；`read` 可能抛 `OSError` 或返回内容错误的页。库只在 SQLite 里记录“哪个槽属于哪个点的哪一页”等元数据，**保留点正文只能持久保存在这块介质上**，库与其他任何位置都不暂存正文。重开目录时可换一个访问同一介质的新对象。
+
+### 保留（`retain_point(point, channels, media)`）
+
+- `point` 是调用方选定的非空名称，UTF-8 字节数 ≤ 128；同一目录至多 128 个点，同名已存在报 `point_exists`，绝不覆盖。`channels` 是 1..16 个互不相同的非空通道名（同样 ≤128 UTF-8 字节）。
+- 各通道的修订、实际正文与背书取自**同一个固定 SQLite 读视图**，先用当前实例各通道的 `Policy` 按原 `proof` 规则核验；缺实例策略或缺活动记录报 `missing_channel`，策略拒绝报 `policy_rejected`。
+- 制品长度必须是 4 KiB 的正整数倍且不超过 `MAX_BYTES`；背书登记名同样 ≤128 UTF-8 字节、至多 32 项、标签为 64 位小写十六进制。不满足新接口记录范围报 `ValueError`。
+- 每页正文占用一个介质槽保存原始页字节，不同点之间绝不共用槽；空闲槽不连续也必须能用。只要未占用槽足够且点数未达上限就须成功，否则报 `no_capacity` 并保留已有点。
+- 全部正文耐久写返回之前，新点在目录中不可见：元数据在最后一个 SQLite 事务里一次提交。写入失败或进程退出后重开，未成功的点不可回切、也不占用后续容量（其遗留在介质上的页所在槽按空闲处理，可被再次分配）；已有点的身份、内容与回切能力连续保持。
+- 成功返回按通道名排序的 `((channel, revision, digest, size), ...)`，摘要是完整实际正文的 SHA-256 小写十六进制；之后活动目录怎么变都不影响保留点。
+
+### 释放（`drop_point(point, media=None)`）
+
+- 只更新 SQLite 目录、释放该点占有的全部槽位记录，**不需要介质在线、不读写介质**，也不影响活动制品。点存在返回 `True`，否则 `False`。释放后可能只剩零散空槽，下一次保留按实际未占用槽分配。
+
+### 回切（`restore_point(point, expected, media)`）
+
+- `expected` 是 1..16 个通道到 `(revision, digest)` 的字典：修订沿用 `publish` 的非空字符串约束，摘要是 64 位小写十六进制。点不存在报 `missing_point`；字典通道集合与该点不完全一致报 `members_mismatch`。
+- 回切开始前从真实目录核对每个通道活动记录的修订与实际正文摘要，不存在或有差异报 `stale_active`，**不读取介质、不改活动目录**。允许回到较早修订，也允许两个不同正文共用同一修订名（按实际摘要区分）。
+- 之后读取保留点各通道正文，核对实际长度、逐页摘要与整件摘要：介质页缺失、长度错误或摘要不符报 `archive_mismatch`；介质/ SQLite 错误原样传播。全部正文确认完好后，再用回切实例各通道 `Policy` 与原 `proof` 规则核验原背书，任一通道被拒即整体报 `policy_rejected`，其他通道也不切换。
+- 介质读取期间不持有阻塞普通 `publish` 的写锁。最终在同一个 SQLite 提交边界（`BEGIN IMMEDIATE`）重新核对整组 `expected`，然后一起替换各通道的活动正文、修订与原背书；期间另一运维的发布若使任一通道与 `expected` 不符，整体报 `stale_active`，谁都不覆盖。
+- 成功回执结构与保留时相同；**不消费保留点**，重试仍按本次传入的 `expected` 重新核对身份。回切不变更其他通道与差分进度，之后普通 `read`/`read_batch` 按原规则读到回切结果。
+
+新增异常 `RollbackDenied(AdmissionDenied)` 只带字符串 `.reason`，取值：`missing_channel`、`point_exists`、`no_capacity`、`missing_point`、`members_mismatch`、`stale_active`、`archive_mismatch`、`policy_rejected`。除调用方在介质回调中自己完成的发布外，任何失败都不更改活动目录；旧格式活动记录与差分激活的活动记录都可以保留和回切。
+
+### 最小可运行例子
+
+仓库内 `rollback_example.py` 是覆盖保留、冲突拒绝、重新确认后回切与释放的完整脚本，`python3 -B rollback_example.py`。下面是最小骨架：
+
+```python
+import hashlib, tempfile
+from pathlib import Path
+from admission import Policy, Releases, RollbackDenied, proof
+
+PAGE = 4096
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+class PageMedia:                       # 介质：每页一个槽，耐久由本类负责
+    def __init__(self, slots):
+        self.slots = slots
+        self._pages = {}
+    def write(self, slot, data):
+        assert len(data) == PAGE       # 整页、返回前已持久、失败抛 OSError
+        self._pages[slot] = bytes(data)
+    def read(self, slot):
+        return self._pages[slot]
+
+root = Path(tempfile.mkdtemp(prefix='rollback-min-'))
+key = b'B' * 32
+rel = Releases(root / 'catalog.db', {
+    ch: Policy({'builder': key}, 1) for ch in ('east', 'west')})
+bodies = {}
+for channel in ('east', 'west'):
+    body = bytes((i * (7 if channel == 'east' else 11) + 1) & 0xff
+                 for i in range(PAGE))
+    bodies[channel] = body
+    item = root / f'{channel}.bin'
+    item.write_bytes(body)
+    rel.publish(channel, 'v1', item,
+                {'builder': proof(key, channel, 'v1', sha(body))})
+
+media = PageMedia(8)
+print(rel.retain_point('before-change', ['east', 'west'], media))   # 保留点
+# ... 发布新版本后，值班人员先确认要替换的当前活动身份：
+expected = {ch: ('v1', sha(bodies[ch])) for ch in ('east', 'west')}
+try:
+    rel.restore_point('before-change', expected, media)
+except RollbackDenied as denied:
+    if denied.reason == 'stale_active':
+        # 冲突后如何重新发起：用当前真实活动身份重新确认，再原样回切。
+        current = {}
+        for channel in ('east', 'west'):
+            revision, data = rel.read(channel)
+            current[channel] = (revision, sha(data))
+        rel.restore_point('before-change', current, media)
+    else:
+        raise
+print(rel.read('east'), rel.read('west'))   # 已是保留点里的原始字节
+# 何时释放：确认不再需要该回退点（新版本已稳定）后释放，槽位立即回收；
+# drop 只改目录、不访问介质，介质离线也能执行。
+assert rel.drop_point('before-change') is True
+assert rel.drop_point('before-change') is False
+```
+
+### 崩溃、容量与并发要点
+
+- 一次保留的所有介质页写完、元数据事务提交之前，点对外不可见；崩溃后重开，`retain_pages` 中没有该点的任何槽位记录，因此这些介质槽自动按空闲回收，不会计入容量。已提交点的槽位记录是槽位分配的唯一权威来源。
+- 8 槽介质上保存四个各占两槽的点后，释放两个其槽位不构成单一连续区间的点，剩余四个离散空槽仍能一次容纳一个四页的新点；满额后再存新名称报 `no_capacity`，旧点与其字节仍可整体回切。
+- `restore_point` 的两次身份核对（读介质前、提交边界内）保证事故处理中不会覆盖另一位运维刚发布的更新：读到 `stale_active` 时，先用普通 `read` 取得当前真实修订与摘要重新确认，再带着新的 `expected` 重发同一保留点即可，保留点本身不被消费。
+- 实跑验收见 `python3 -I /workspace/verify/acceptance_rollback.py`：打印实际释放槽、四次“持久写后、`write` 返回前”中断后仍可回切的点与槽位实际复用结果，以及策略拒绝、并发发布拒绝和最终双通道 `read_batch` 交付的实际活动修订与摘要。
 
 
 维护窗口只够发送少量 4 KiB 变更页时，发布方通过可信通道给出一个 `offer`（通道、基准/目标修订名、两份完整制品的 SHA-256、共同长度 `size`、至多 16 个变更页的页号与目标页摘要、至多 32 个目标背书标签）。接收端把已验证页持久化到调用方提供的 `work_dir`，把 `offer` 身份与确认进度保存在同一个 SQLite 目录；激活时用本次实例的 `Policy` 重新核验完整目标字节与目标背书，再在一个提交边界内原子切换。
@@ -306,10 +401,12 @@ assert denied.aborts == 0 and not list(denied.spool.glob('*.part'))  # 分配失
 运行与回归：
 
 ```sh
-python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个 + test_recovery.py 21 个
+python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个 + test_recovery.py 21 个 + test_rollback.py 39 个
 python3 -B demo.py
 python3 -B delta_example.py
 python3 -B batch_example.py
 python3 -B recovery_example.py
-python3 -I /workspace/verify/acceptance_batch.py  # 任务书三场景实跑与 RSS 测量
+python3 -B rollback_example.py
+python3 -I /workspace/verify/acceptance_rollback.py  # 定额回滚两场景实跑
+python3 -I /workspace/verify/acceptance_batch.py     # 任务书三场景实跑与 RSS 测量
 ```
