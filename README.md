@@ -401,7 +401,7 @@ assert denied.aborts == 0 and not list(denied.spool.glob('*.part'))  # 分配失
 运行与回归：
 
 ```sh
-python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个 + test_recovery.py 21 个 + test_rollback.py 39 个
+python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个 + test_recovery.py 21 个 + test_rollback.py 39 个 + test_image.py 20 个
 python3 -B demo.py
 python3 -B delta_example.py
 python3 -B batch_example.py
@@ -409,4 +409,116 @@ python3 -B recovery_example.py
 python3 -B rollback_example.py
 python3 -I /workspace/verify/acceptance_rollback.py  # 定额回滚两场景实跑
 python3 -I /workspace/verify/acceptance_batch.py     # 任务书三场景实跑与 RSS 测量
+python3 -B image_min.py                             # 离线镜像最小例子（见下）
+python3 -I acceptance_image.py                      # 镜像组装与现场读取实跑
 ```
+
+## 边缘离线介质镜像（`Releases.build_image` / `MountedImage`）
+
+同一块只读介质要同时服务两种现场环境（例如 `arm` 与 `x86`）：它们各自只需要自己的根组件及其声明的兼容提供方。`build_image` 从 `Releases` 目录取出已核验的候选项，按配置组装命名空间并把不同内容的整页去重写入介质；现场程序只凭一份可经 JSON 往返的描述 `descriptor` 和“按槽读取”的回调，就能按配置与路径读取指定字节区间，不需要原目录、制品、密钥或网络。
+
+### 从已批准组件组装（`Releases.build_image`）
+
+`build_image(channels, profiles, image_path, *, slots, work_dir) -> descriptor`：
+
+- `channels` 是 1–8 个互不相同的候选通道名；所有候选**经由既有的 `read_batch` 入口**在同一固定 SQLite 读视图内取字节并按各通道 `Policy` 与原有 `proof` 规则核验，跨通道凭据规则照旧。任一候选被拒（缺通道、签名不足、凭据冲突）时原异常（`BatchDenied` 等）原样向上传播，不产生镜像。
+- `profiles` 是 1–2 个配置名到 1–4 个根通道名的字典；根必须属于候选通道。配置名与通道名非空且 UTF-8 字节数 ≤ 128。
+- `slots` 是介质容纳的 4 KiB 槽数，取 1–512 的整数（`bool` 不被接受）。`image_path` 的父目录必须存在、目标必须尚不存在；`work_dir` 是调用方独占的已存在空目录，成功或失败后仍为空。
+- 每个通道的已签署正文是一份 UTF-8 JSON 对象，**恰好**含 `requires` 与 `files`：
+  - `requires`：至多 3 项，每项是 1–4 个不同候选通道名的列表，表示“该依赖可由其中任一提供方满足”。
+  - `files`：至多 16 个文件；键为相对 POSIX 路径（≤128 字节、每段只含 ASCII 字母数字 `_ - .`、段非空且不是 `.`/`..`），值为**标准 Base64** 编码的原始内容。每文件解码后 1–16 个整页，每组件合计 ≤64 页。
+  - 重复 JSON 字段、非法内容、越界参数或路径一律 `ValueError`。
+- 解析与选择：从每个配置的根出发，每个已选组件的每项依赖必须指定一个声明的提供方，沿这些关系**从根可达**的组件才属于该配置；同一组件可同时满足多项依赖或共同依赖。所选组件贡献的路径合为该配置的命名空间：同一路径内容相同可合用，内容不同则组合不可用；文件路径同时是另一文件的父路径也不可用。不同配置的同一路径可有不同内容。
+- 若某配置**没有任何**可用提供方组合（全部内容冲突或父子路径冲突），报 `ImageDenied.reason = 'namespace_conflict'`，不产生镜像。
+- 选定组合后，同一逻辑页内容的字节在跨文件、组件、配置间**共用同一物理槽**。只要存在一组组合、其所有可见文件中不同内容的整页数 ≤ `slots`，就必须成功（实现也允许更紧凑表示并自选合格提供方）；命名空间有解却装不下时报 `ImageDenied.reason = 'no_capacity'`。
+- 镜像由完整 4 KiB 槽组成，实际大小 = 不同内容页数 × 4096，最多 `slots * 4096`（所有配置都无文件时为 0 字节）。先写同目录临时文件再 `os.replace` 到 `image_path`，读完、选好、写完整份镜像前目标路径不可见；任何拒绝或文件操作失败都不留下部分目标，文件系统异常原样传播。
+- 返回的 `descriptor` 可 JSON 往返，含：`format`（`edge-image-v1`）、`image_size`（镜像实际字节数）、`profiles`（配置名 → `channels`：所选组件通道升序列表，`files`：路径 → `[size, 完整实际文件 SHA-256 小写十六进制]`）、`index`（每个可见路径按逻辑页的 `[槽号, 页 SHA-256]` 路由）。`index` 只存路由/摘要/定位；文件正文与任何可还原编码只存在于镜像槽中。描述转成 UTF-8 JSON 后 ≤256 KiB。
+
+### 现场按配置读取（`MountedImage`）
+
+`MountedImage(descriptor, read_slot)`，`read_slot(slot)` 由现场提供：槽号从零开始，只能访问 `image_size` 内的槽，返回该槽的 4096 字节。构造时不读介质，也不需要原目录、制品、密钥或网络。
+
+`read(profile, path, offset, size) -> bytes`：
+
+- `offset` 为非负整数、`size` 为 1–4096 的整数（`bool` 不被接受），区间必须完全位于文件内。未知配置 → `profile_missing`；配置内无此文件 → `path_missing`；合法数值但区间越界 → `range_invalid`。以上三种都在调用 `read_slot` **之前**判定，槽读取次数为 0。畸形参数或描述抛 `ValueError`。
+- 任何合法区间至多调用两次 `read_slot`（跨文件逻辑页时最多两页）。返回前用描述中的页摘要核验实际取得的槽字节属于该配置所选的文件与位置。
+- 槽返回错误长度或数据无法通过内容验证 → `ImageDenied.reason = 'image_mismatch'`，不给部分结果；`read_slot` 抛 `OSError` 时原样传播。
+- 新增异常 `ImageDenied(AdmissionDenied)` 只带字符串 `.reason`：`namespace_conflict`、`no_capacity`、`profile_missing`、`path_missing`、`range_invalid`、`image_mismatch`。原有目录入口（`publish`/`read`/`read_batch` 等）及其行为保持不变。
+
+### 最小可运行例子
+
+仓库内 `test_image.py` 覆盖组装、分享、拒绝与现场读取的各条路径；下面的脚本保存到含 `admission.py` 的目录直接 `python3 -B image_min.py` 即可运行：
+
+```python
+import base64, hashlib, json, tempfile
+from pathlib import Path
+from admission import ImageDenied, MountedImage, Policy, Releases, proof
+
+PAGE = 4096
+def sha(b): return hashlib.sha256(b).hexdigest()
+def b64(b): return base64.b64encode(b).decode()
+def page(seed):                                   # 一块高熵 4 KiB 页
+    out = bytearray()
+    n = 0
+    while len(out) < PAGE:
+        out += hashlib.sha256(f'{seed}-{n}'.encode()).digest(); n += 1
+    return bytes(out[:PAGE])
+
+A, B, C = page('A'), page('B'), page('C')
+root = Path(tempfile.mkdtemp(prefix='image-min-'))
+db, work = root / 'catalog.db', root / 'work'
+work.mkdir()
+# 每个通道用自己的密钥：read_batch 规定同一原始密钥在批内只能占一个名额。
+keys = {ch: hashlib.sha256(f'{ch}-builder'.encode()).digest() for ch in ('arm', 'x86')}
+
+def publish(rel, channel, document):
+    body = json.dumps(document, separators=(',', ':'), sort_keys=True).encode()
+    path = root / f'{channel}.json'; path.write_bytes(body)
+    rel.publish(channel, 'v1', path,
+                {'builder': proof(keys[channel], channel, 'v1', sha(body))})
+
+rel = Releases(db, {ch: Policy({'builder': keys[ch]}, 1) for ch in ('arm', 'x86')})
+# 组件正文：requires 声明依赖提供方，files 是 路径→标准 Base64 原始内容
+publish(rel, 'arm', {'requires': [], 'files': {'bin/run': b64(A + B)}})
+publish(rel, 'x86', {'requires': [], 'files': {'bin/run': b64(B + C)}})
+
+image = root / 'medium.img'
+descriptor = rel.build_image(['arm', 'x86'], {'arm': ['arm'], 'x86': ['x86']},
+                             image, slots=3, work_dir=work)
+print('image bytes:', descriptor['image_size'], 'slot 数:', descriptor['image_size'] // PAGE)
+
+# —— 移交现场：只把 descriptor(JSON) 和镜像槽交给现场 ——
+handed = json.loads(json.dumps(descriptor))
+raw = image.read_bytes()
+def read_slot(slot):                              # 现场按槽读；坏介质可抛 OSError
+    return raw[slot * PAGE:(slot + 1) * PAGE]
+
+mounted = MountedImage(handed, read_slot)          # 构造不读介质
+print(mounted.read('arm', 'bin/run', PAGE - 2, 4) == A[-2:] + B[:2])   # 跨页读
+print(mounted.read('x86', 'bin/run', 0, 4) == B[:4])
+try:
+    mounted.read('arm', 'plugins/core', 0, 1)
+except ImageDenied as denied:
+    print('denied:', denied.reason)                # path_missing
+
+# —— 现场介质读失败时 ——
+def broken_slot(slot):
+    raise OSError('medium offline')                # OSError 原样传播，可换槽/重试
+try:
+    MountedImage(handed, broken_slot).read('arm', 'bin/run', 0, 4)
+except OSError as exc:
+    print('retry later:', exc)
+def wrong_length(slot):
+    return b'short'                                # 长度错误 → image_mismatch
+try:
+    MountedImage(handed, wrong_length).read('arm', 'bin/run', 0, 4)
+except ImageDenied as denied:
+    print('corrupt:', denied.reason)               # image_mismatch
+```
+
+现场约定：
+
+- 把 `descriptor` 经可信分发渠道送到现场并做 JSON 往返，用 `read_slot` 读取实际镜像槽即可挂载；同一份镜像可同时供两种配置，各自只打开自己组装出的路径。
+- `read_slot` 抛 `OSError`（介质离线、读失败）时原样向上传播：由现场重试或更换介质，不要当作内容错误。
+- 槽返回长度不对或数据与描述不符时报 `image_mismatch` 且不返回部分结果：此时介质已损坏，应改用另一副本或重新部署；恢复正常槽后可用新的 `MountedImage` 实例继续读取。
+- 描述只含摘要与槽路由，不含正文，可安全随镜像一起分发；正文与任何可还原编码都只在镜像槽里。

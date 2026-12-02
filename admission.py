@@ -1,6 +1,8 @@
 """Require multiple trusted attestations before distributing release bytes."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -9,6 +11,8 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
+from itertools import product
 from collections import deque
 from contextlib import closing
 from itertools import combinations
@@ -47,6 +51,25 @@ RECOVERY_MAX_PAGES = 4
 RECOVERY_SLOTS = 2
 RECOVERY_READ_LIMIT = 2
 RECOVERY_MAX_ERRORS = 2
+
+
+# Output image for the offline edge medium.  A slot is one whole 4 KiB page.
+# Same-content logical pages are stored once; the descriptor routes profile
+# paths into slots by page digest.
+IMAGE_FORMAT = 'edge-image-v1'
+IMAGE_SLOT_HINT = 4 * 1024
+MAX_IMAGE_CHANNELS = 8
+MAX_IMAGES_PROFILES = 2
+MAX_IMAGE_ROOTS = 4
+MAX_IMAGE_REQUIRES = 3
+MAX_IMAGE_PROVIDERS = 4
+MAX_IMAGE_FILES = 16
+MAX_IMAGE_FILE_PAGES = 16
+MAX_IMAGE_PAGES = 64
+MAX_IMAGE_PATH_BYTES = 128
+MAX_IMAGE_DESCRIPTOR_BYTES = 256 * 1024
+IMAGE_READ_LIMIT = 2
+IMAGE_PATH_SEGMENT = re.compile(r'^[A-Za-z0-9_.-]+$')
 
 
 class AdmissionDenied(Exception):
@@ -139,6 +162,28 @@ class RollbackDenied(AdmissionDenied):
       or fails its recorded per-page/full-body digest check.
     * ``policy_rejected`` -- this instance's channel Policy refuses the
       retained endorsements under the original ``proof`` rule.
+    """
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class ImageDenied(AdmissionDenied):
+    """An offline image could not be assembled or read.
+
+    ``reason`` is one of:
+
+    * ``namespace_conflict`` -- no configuration has an available provider
+      combination whose visible paths agree (equal content may share a path;
+      different content or a file that is also another file's parent may not).
+    * ``no_capacity`` -- a namespace assignment exists but even sharing every
+      distinct page cannot fit the result in the requested number of slots.
+    * ``profile_missing`` -- the mounted descriptor has no such configuration.
+    * ``path_missing`` -- the named path is not visible in that configuration.
+    * ``range_invalid`` -- a well-typed interval extends past the file's end.
+    * ``image_mismatch`` -- a slot callback or the stored routing metadata
+      could not produce bytes that match the descriptor's content digests.
     """
 
     def __init__(self, reason):
@@ -639,6 +684,454 @@ def _recovery_solve(surviving):
                 for column in range(RECOVERY_GROUP_PAGES)]
             rhs[other] ^= _gf_scale_int(rhs[pivot], factor)
     return [value.to_bytes(PAGE_SIZE, 'little') for value in rhs]
+
+
+# ---------------------------------------------------------------------------
+# Offline images: component bodies, dependency resolution and slot packing.
+# ---------------------------------------------------------------------------
+
+def _image_path(value, field):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{field} must be a relative POSIX path')
+    if len(value.encode('utf-8')) > MAX_IMAGE_PATH_BYTES:
+        raise ValueError(f'{field} is longer than {MAX_IMAGE_PATH_BYTES} UTF-8 bytes')
+    for part in value.split('/'):
+        if not part or part in ('.', '..') or IMAGE_PATH_SEGMENT.fullmatch(part) is None:
+            raise ValueError(f'{field} must use plain path segments')
+    return value
+
+
+def _image_bytes_pages(blob):
+    return [blob[start:start + PAGE_SIZE] for start in range(0, len(blob), PAGE_SIZE)]
+
+
+def _parse_component(channel, raw):
+    """Validate one channel's signed JSON body and return normalized content."""
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(f'component {channel!r} body is not UTF-8') from exc
+
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f'component {channel!r} repeats JSON field {key!r}')
+            result[key] = value
+        return result
+
+    try:
+        document = json.loads(text, object_pairs_hook=reject_duplicates)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'component {channel!r} body is not valid JSON') from exc
+    except ValueError:
+        raise
+    if not isinstance(document, dict) or set(document) != {'requires', 'files'}:
+        raise ValueError(f'component {channel!r} must contain exactly requires and files')
+
+    requires_raw = document['requires']
+    if not isinstance(requires_raw, list) or len(requires_raw) > MAX_IMAGE_REQUIRES:
+        raise ValueError(f'component {channel!r} requires must list at most 3 groups')
+    requires = []
+    for group_no, group in enumerate(requires_raw):
+        if not isinstance(group, list) or not 1 <= len(group) <= MAX_IMAGE_PROVIDERS:
+            raise ValueError(
+                f'component {channel!r} requires[{group_no}] must list 1 to 4 providers')
+        seen = set()
+        providers = []
+        for item in group:
+            name = _check_text(item, f'requires[{group_no}] provider')
+            if name in seen:
+                raise ValueError(f'component {channel!r} repeats a provider name')
+            seen.add(name)
+            providers.append(name)
+        requires.append(providers)
+
+    files_raw = document['files']
+    if not isinstance(files_raw, dict) or len(files_raw) > MAX_IMAGE_FILES:
+        raise ValueError(f'component {channel!r} files must have at most 16 entries')
+    files = {}
+    page_count = 0
+    for path, encoded in files_raw.items():
+        _image_path(path, f'component {channel!r} file path')
+        if not isinstance(encoded, str):
+            raise ValueError(f'component {channel!r} file {path!r} must be Base64 text')
+        try:
+            blob = base64.b64decode(encoded.encode('ascii'), validate=True)
+        except (binascii.Error, UnicodeEncodeError) as exc:
+            raise ValueError(
+                f'component {channel!r} file {path!r} is not standard Base64') from exc
+        if base64.b64encode(blob).decode('ascii') != encoded:
+            raise ValueError(f'component {channel!r} file {path!r} is not standard Base64')
+        if (not 1 <= len(blob) // PAGE_SIZE <= MAX_IMAGE_FILE_PAGES
+                or len(blob) % PAGE_SIZE):
+            raise ValueError(
+                f'component {channel!r} file {path!r} must decode to 1 to '
+                f'{MAX_IMAGE_FILE_PAGES} whole {PAGE_SIZE}-byte pages')
+        pages = _image_bytes_pages(blob)
+        page_count += len(pages)
+        if page_count > MAX_IMAGE_PAGES:
+            raise ValueError(f'component {channel!r} decodes to more than 64 pages')
+        files[path] = (len(blob), tuple(pages))
+    return {'requires': requires, 'files': files}
+
+
+def _image_namespace(selection, components):
+    """Return ``(files, None)`` or ``(None, reason)`` for one selection.
+
+    ``files`` maps each visible path to ``(size, pages)``.  Equal content at a
+    path is shared; different content, or a file that is also another file's
+    parent directory, makes the selection unusable.
+    """
+    files = {}
+    for channel in selection:
+        for path, record in components[channel]['files'].items():
+            current = files.get(path)
+            if current is None:
+                files[path] = record
+            elif current != record:
+                return None, 'content'
+    for path in files:
+        parts = path.split('/')
+        for end in range(1, len(parts)):
+            if '/'.join(parts[:end]) in files:
+                return None, 'parent'
+    return files, None
+
+
+def _image_selections(roots, components):
+    """Every closed dependency selection rooted at ``roots``, in discovery order.
+
+    Each selected component's every dependency group must contain at least
+    one selected provider; groups and their declared providers are expanded
+    in the order the component body lists them, so a provider the author
+    lists first is tried first.  Expansions are explored depth-first over
+    sets, so shared dependencies and one provider filling several demands
+    collapse naturally.  A group naming only non-candidate channels can
+    never close and yields nothing.
+    """
+    if any(root not in components for root in roots):
+        return []
+    closed = []
+    seen = set()
+
+    def walk(selected):
+        if selected in seen:
+            return
+        seen.add(selected)
+        for channel in sorted(selected):
+            for group in components[channel]['requires']:
+                if any(provider in selected for provider in group):
+                    continue
+                for provider in group:
+                    if provider not in components:
+                        continue
+                    walk(selected | frozenset((provider,)))
+                return
+        closed.append(tuple(sorted(selected)))
+
+    walk(frozenset(roots))
+    return closed
+
+
+def _image_pack(files_by_profile, slots):
+    """Map each distinct visible page digest to a physical slot.
+
+    Returns ``(slot_for_digest, slot_pages)`` or ``None`` when the profiles
+    expose more distinct pages than ``slots``.  Identical page content shares
+    one slot regardless of file, component or profile.  Slot order is sorted
+    by digest so the layout is deterministic and independent of input order.
+    """
+    pages_by_digest = {}
+    for files in files_by_profile.values():
+        for _size, pages in files.values():
+            for page in pages:
+                pages_by_digest.setdefault(hashlib.sha256(page).hexdigest(), page)
+    if len(pages_by_digest) > slots:
+        return None
+    ordered = sorted(pages_by_digest)
+    return ({digest: slot for slot, digest in enumerate(ordered)},
+            [pages_by_digest[digest] for digest in ordered])
+
+
+def _image_descriptor(files_by_profile, selections, slot_for_digest, image_size):
+    """Build the trusted, JSON-round-trippable descriptor.
+
+    ``index.routes`` maps each profile's visible path to one entry per
+    logical page: the physical slot plus that logical page's SHA-256.  The
+    per-page digest lets a mount verify exactly the pages it read (at most
+    two) without needing the whole file.  File bodies and any reversible
+    encoding stay in the image slots; the descriptor carries only sizes,
+    digests and slot numbers.
+    """
+    profiles = {}
+    routes = {}
+    for name in sorted(files_by_profile):
+        files = files_by_profile[name]
+        visible = {}
+        page_routes = {}
+        for path in sorted(files):
+            size, pages = files[path]
+            visible[path] = [size, hashlib.sha256(b''.join(pages)).hexdigest()]
+            page_routes[path] = [
+                [slot_for_digest[hashlib.sha256(page).hexdigest()],
+                 hashlib.sha256(page).hexdigest()]
+                for page in pages]
+        profiles[name] = {'channels': list(selections[name]), 'files': visible}
+        routes[name] = page_routes
+    return {
+        'format': IMAGE_FORMAT,
+        'image_size': image_size,
+        'profiles': profiles,
+        'index': {'routes': routes},
+    }
+
+
+def _image_check_descriptor(descriptor):
+    """Validate a round-tripped descriptor and return routing views.
+
+    Returns ``(views, image_size)`` where ``views`` maps a profile name to
+    ``{path: (size, full_digest, [(slot, page_digest), ...])}``.  Malformed
+    structure raises ``ValueError``.
+    """
+    if not isinstance(descriptor, dict):
+        raise ValueError('descriptor must be a dictionary')
+    if set(descriptor) != {'format', 'image_size', 'profiles', 'index'}:
+        raise ValueError(
+            'descriptor must contain exactly format, image_size, profiles and index')
+    fmt = descriptor['format']
+    if not isinstance(fmt, str) or not fmt or len(fmt.encode('utf-8')) > 32:
+        raise ValueError(
+            'descriptor format must be a nonempty string of at most 32 UTF-8 bytes')
+    if fmt != IMAGE_FORMAT:
+        raise ValueError(f'unsupported descriptor format {fmt!r}')
+    image_size = descriptor['image_size']
+    if type(image_size) is not int or image_size < 0 or image_size % PAGE_SIZE != 0:
+        raise ValueError('descriptor image_size must be a nonnegative multiple of 4096')
+    slot_count = image_size // PAGE_SIZE
+
+    profiles_raw = descriptor['profiles']
+    if (not isinstance(profiles_raw, dict)
+            or not 1 <= len(profiles_raw) <= MAX_IMAGES_PROFILES):
+        raise ValueError('descriptor must carry 1 to 2 profiles')
+    index_raw = descriptor['index']
+    if not isinstance(index_raw, dict) or set(index_raw) != {'routes'}:
+        raise ValueError('descriptor index must contain exactly routes')
+    routes_raw = index_raw['routes']
+    if not isinstance(routes_raw, dict) or set(routes_raw) != set(profiles_raw):
+        raise ValueError('descriptor index routes must match the profile set')
+
+    views = {}
+    for profile_name, entry in profiles_raw.items():
+        _check_text(profile_name, 'profile name')
+        if not isinstance(entry, dict) or set(entry) != {'channels', 'files'}:
+            raise ValueError('each profile must contain exactly channels and files')
+        channels = entry['channels']
+        if (not isinstance(channels, list) or not channels
+                or len(channels) > MAX_IMAGE_CHANNELS
+                or any(not isinstance(name, str) for name in channels)
+                or channels != sorted(set(channels))):
+            raise ValueError('profile channels must be a sorted distinct nonempty list')
+        for name in channels:
+            _check_text(name, 'profile channel')
+        files = entry['files']
+        if not isinstance(files, dict):
+            raise ValueError('profile files must be a dictionary')
+        routes = routes_raw[profile_name]
+        if not isinstance(routes, dict) or set(routes) != set(files):
+            raise ValueError('profile routes must match the visible file set')
+        routed = {}
+        for path, record in files.items():
+            _image_path(path, 'descriptor file path')
+            if (not isinstance(record, list) or len(record) != 2
+                    or type(record[0]) is not int or record[0] <= 0):
+                raise ValueError('descriptor file entries must be [size, digest]')
+            size, digest = record
+            _check_hex64(digest, 'descriptor file digest')
+            page_routes = routes[path]
+            pages = (size + PAGE_SIZE - 1) // PAGE_SIZE
+            if not isinstance(page_routes, list) or len(page_routes) != pages:
+                raise ValueError('descriptor routes must cover every file page')
+            normalized = []
+            for item in page_routes:
+                if (not isinstance(item, list) or len(item) != 2
+                        or type(item[0]) is not int
+                        or not 0 <= item[0] < slot_count):
+                    raise ValueError('descriptor route is outside image_size')
+                _check_hex64(item[1], 'descriptor page digest')
+                normalized.append((item[0], item[1]))
+            routed[path] = (size, digest, normalized)
+        for path in routed:
+            parts = path.split('/')
+            for end in range(1, len(parts)):
+                if '/'.join(parts[:end]) in routed:
+                    raise ValueError('descriptor file is also another file parent')
+        views[profile_name] = routed
+
+    try:
+        encoded = json.dumps(descriptor, ensure_ascii=False).encode('utf-8')
+    except (TypeError, ValueError) as exc:
+        raise ValueError('descriptor is not JSON serializable') from exc
+    if len(encoded) > MAX_IMAGE_DESCRIPTOR_BYTES:
+        raise ValueError('descriptor exceeds the 256 KiB limit')
+    return views, image_size
+
+
+class MountedImage:
+    """Read one profile's files from an offline image through a slot callback.
+
+    Construction touches neither medium nor directory.  ``read_slot(slot)``
+    returns exactly the 4096 bytes of one slot (slot zero is the first slot
+    of the image).  Every returned interval is checked against the
+    descriptor before any byte is released, and a legal interval uses at
+    most two slot reads.
+    """
+
+    def __init__(self, descriptor, read_slot):
+        if not callable(read_slot):
+            raise ValueError('read_slot must be callable')
+        self._views, self._image_size = _image_check_descriptor(descriptor)
+        self._read_slot = read_slot
+
+    def _page(self, slot, digest):
+        page = self._read_slot(slot)
+        if not isinstance(page, (bytes, bytearray, memoryview)) or len(page) != PAGE_SIZE:
+            raise ImageDenied('image_mismatch')
+        page = bytes(page)
+        if hashlib.sha256(page).hexdigest() != digest:
+            raise ImageDenied('image_mismatch')
+        return page
+
+    def read(self, profile, path, offset, size):
+        if not isinstance(profile, str) or not isinstance(path, str):
+            raise ValueError('profile and path must be strings')
+        if (type(offset) is not int or type(size) is not int
+                or offset < 0 or not 1 <= size <= PAGE_SIZE):
+            raise ValueError(
+                'offset must be a nonnegative integer and size an integer from 1 to 4096')
+        files = self._views.get(profile)
+        if files is None:
+            raise ImageDenied('profile_missing')
+        routed = files.get(path)
+        if routed is None:
+            raise ImageDenied('path_missing')
+        length, _digest, page_routes = routed
+        if offset > length or size > length - offset:
+            raise ImageDenied('range_invalid')
+
+        first = offset // PAGE_SIZE
+        last = (offset + size - 1) // PAGE_SIZE
+        # A size of at most 4096 covers at most two logical pages.
+        window = bytearray()
+        for page_no in range(first, last + 1):
+            slot, page_digest = page_routes[page_no]
+            window.extend(self._page(slot, page_digest))
+        start = offset - first * PAGE_SIZE
+        return bytes(window[start:start + size])
+
+
+def _image_page_set(files):
+    """The set of distinct page digests a namespace exposes."""
+    return frozenset(hashlib.sha256(page).hexdigest()
+                     for _size, pages in files.values() for page in pages)
+
+
+def _prune_image_options(options):
+    """Drop selections whose page set strictly contains another's.
+
+    ``options`` is a list of ``(selection, page_set, files)``.  A superset
+    selection can never pack when its subset cannot, and choosing a subset is
+    always at least as informative, so supersets are never useful.  Equal
+    page sets keep only the first (deterministic) selection.
+    """
+    pruned = []
+    seen = set()
+    for option in options:
+        pages = option[1]
+        if pages in seen:
+            continue
+        seen.add(pages)
+        if any(other_pages < pages for _sel, other_pages, _files in options):
+            continue
+        pruned.append(option)
+    return pruned
+
+
+class _ImageSink:
+    """In-memory batch sink used only to collect the verified candidates.
+
+    ``read_batch`` already verified every channel's bytes against its Policy
+    in one pinned view; this sink merely remembers the segments it receives
+    until the batch commits.
+    """
+
+    def __init__(self):
+        self.bodies = {}
+        self._buffers = {}
+
+    def write(self, channel, offset, data):
+        buffer = self._buffers.setdefault(channel, bytearray())
+        if offset != len(buffer):
+            raise ValueError(f'non-contiguous segment for channel {channel!r}')
+        buffer.extend(data)
+
+    def commit(self, receipt):
+        bodies = {channel: bytes(buffer) for channel, buffer in self._buffers.items()}
+        for channel, _revision, _digest, _size, _signers in receipt:
+            bodies.setdefault(channel, b'')
+        self.bodies = bodies
+
+    def abort(self):
+        self._buffers.clear()
+        self.bodies.clear()
+
+
+def _image_combinations(options):
+    """Yield every ``{profile: (selection, files)}`` choice combination.
+
+    Profiles are visited in sorted name order and each profile's choices in
+    selection order, so the first yielding combination is deterministic.
+    """
+    profiles = sorted(options)
+    if not profiles:
+        yield {}
+        return
+    for combo in product(*(options[profile] for profile in profiles)):
+        yield dict(zip(profiles, combo))
+
+
+def _write_image(out_path, slot_pages, slots):
+    """Write the packed image beside ``out_path`` and atomically publish it.
+
+    The target name stays absent until the entire image is written and
+    fsynced; on any file error the temporary file is removed and the original
+    exception propagates.  The image is a whole number of 4 KiB slots.
+    """
+    if len(slot_pages) > slots:
+        raise ImageDenied('no_capacity')
+    parent = out_path.parent
+    handle, temp_name = tempfile.mkstemp(prefix=f'.{out_path.name}.', suffix='.tmp', dir=parent)
+    try:
+        with os.fdopen(handle, 'wb') as stream:
+            for page in slot_pages:
+                if len(page) != PAGE_SIZE:
+                    raise ValueError('slot payload must be exactly 4096 bytes')
+                stream.write(page)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, out_path)
+        temp_name = None
+        dir_fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
 
 
 class Releases:
@@ -1511,6 +2004,151 @@ class Releases:
             # This entry stages no body in work_dir (bytes stream straight
             # from the pinned SQLite view to the sink), so the caller's
             # dedicated directory is left as it was supplied: empty.
+
+    # ------------------------------------------------------------------
+    # Offline image assembly (build_image)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_image_channels(channels):
+        if isinstance(channels, (str, bytes)):
+            raise ValueError('channels must be a sequence of channel name strings')
+        try:
+            names = list(channels)
+        except TypeError as exc:
+            raise ValueError('channels must be a sequence of channel name strings') from exc
+        if not 1 <= len(names) <= MAX_IMAGE_CHANNELS:
+            raise ValueError(f'channels must contain 1 to {MAX_IMAGE_CHANNELS} distinct names')
+        normalized = []
+        seen = set()
+        for name in names:
+            _check_text(name, 'channel')
+            if name in seen:
+                raise ValueError(f'duplicate channel name: {name!r}')
+            seen.add(name)
+            normalized.append(name)
+        return normalized
+
+    @staticmethod
+    def _validate_image_profiles(profiles, channel_set):
+        if not isinstance(profiles, dict) or not 1 <= len(profiles) <= MAX_IMAGES_PROFILES:
+            raise ValueError('profiles must map 1 to 2 names to root channel sequences')
+        normalized = {}
+        for name, roots in profiles.items():
+            _check_text(name, 'profile name')
+            if isinstance(roots, (str, bytes)):
+                raise ValueError(f'profile {name!r} roots must be a sequence of channel names')
+            try:
+                items = list(roots)
+            except TypeError as exc:
+                raise ValueError(
+                    f'profile {name!r} roots must be a sequence of channel names') from exc
+            if not 1 <= len(items) <= MAX_IMAGE_ROOTS:
+                raise ValueError(
+                    f'profile {name!r} must list 1 to {MAX_IMAGE_ROOTS} root channels')
+            seen = set()
+            for root in items:
+                _check_text(root, 'root channel')
+                if root in seen:
+                    raise ValueError(f'profile {name!r} repeats root channel {root!r}')
+                if root not in channel_set:
+                    raise ValueError(
+                        f'profile {name!r} root {root!r} is not a candidate channel')
+                seen.add(root)
+            normalized[name] = tuple(items)
+        return normalized
+
+    def build_image(self, channels, profiles, image_path, *, slots, work_dir):
+        """Assemble approved channel components into one offline slot image.
+
+        ``channels`` names 1..8 candidate channels; their signed bytes come
+        from one pinned ``read_batch`` read view (same endorsements and the
+        same cross-channel credential rule).  ``profiles`` maps 1..2
+        configuration names to 1..4 root channel names.  For each profile the
+        declared dependency providers are resolved; every distinct logical
+        page across all profiles' visible files occupies one 4 KiB slot.
+        ``image_path`` becomes visible only after the whole image is written;
+        ``work_dir`` is the caller's dedicated empty directory and is empty
+        again on return.
+
+        Returns a JSON-round-trippable descriptor for ``MountedImage``.
+        """
+        names = self._validate_image_channels(channels)
+        channel_set = set(names)
+        profile_roots = self._validate_image_profiles(profiles, channel_set)
+        if type(slots) is not int or not 1 <= slots <= 512:
+            raise ValueError('slots must be an integer from 1 to 512')
+        work_path = Path(work_dir)
+        if not work_path.is_dir():
+            raise ValueError('work_dir must be an existing directory')
+        if any(work_path.iterdir()):
+            raise ValueError('work_dir must be empty')
+        out_path = Path(image_path)
+        if not out_path.parent.is_dir():
+            raise ValueError('image_path parent directory must exist')
+        if os.path.lexists(out_path):
+            raise ValueError('image_path must not already exist')
+
+        # Fetch every candidate through read_batch's own admission path so the
+        # same pinned view and cross-channel credential rule apply.  Any
+        # rejected candidate propagates its original exception.
+        sink = _ImageSink()
+        self.read_batch(names, sink, work_dir=work_path)
+        components = {}
+        for channel in names:
+            components[channel] = _parse_component(channel, sink.bodies[channel])
+
+        # A profile is usable when at least one closed dependency selection
+        # exists whose visible paths do not conflict.  Selections that differ
+        # only in the same union of pages are equivalent for packing; keep
+        # the first (declaration order) and prune selections whose page set
+        # is a strict superset of another's.
+        options = {}
+        for profile in sorted(profile_roots):
+            choices = []
+            for selection in _image_selections(profile_roots[profile], components):
+                files, conflict = _image_namespace(selection, components)
+                if conflict is not None:
+                    continue
+                choices.append((selection, _image_page_set(files), files))
+            if not choices:
+                raise ImageDenied('namespace_conflict')
+            choices = _prune_image_options(choices)
+            options[profile] = [(selection, files) for selection, _pages, files in choices]
+
+        # Pages are shared across profiles, so a single profile showing more
+        # distinct pages than ``slots`` can never fit.  That is the capacity
+        # floor: if it exceeds ``slots`` the namespaces exist but cannot fit,
+        # so report capacity rather than conflict.
+        minimum = max(min(len(_image_page_set(files)) for _sel, files in choices)
+                      for choices in options.values())
+        if minimum > slots:
+            raise ImageDenied('no_capacity')
+
+        # Try every per-profile combination until one packs into ``slots``.
+        # The floor guarantees at least the minimal combination fits, so the
+        # loop always finds one; anything else would be a bug, not a denial.
+        packed = None
+        for combo in _image_combinations(options):
+            files_by_profile = {profile: files for profile, (_sel, files) in combo.items()}
+            result = _image_pack(files_by_profile, slots)
+            if result is not None:
+                packed = (combo, result)
+                break
+        if packed is None:
+            raise ImageDenied('no_capacity')
+
+        combo, (slot_for_digest, slot_pages) = packed
+        chosen = {profile: combo[profile][0] for profile in combo}
+        files_by_profile = {profile: combo[profile][1] for profile in combo}
+        image_size = len(slot_pages) * PAGE_SIZE
+        descriptor = _image_descriptor(files_by_profile, chosen, slot_for_digest, image_size)
+        encoded = json.dumps(descriptor, ensure_ascii=False).encode('utf-8')
+        if len(encoded) > MAX_IMAGE_DESCRIPTOR_BYTES:
+            raise ValueError('descriptor exceeds the 256 KiB limit')
+
+        _write_image(out_path, slot_pages, slots)
+        return descriptor
 
     @staticmethod
     def _current_identity(db, channel):
