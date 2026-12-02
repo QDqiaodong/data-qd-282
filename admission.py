@@ -5,13 +5,22 @@ import base64
 import binascii
 import hashlib
 import hmac
+import importlib
 import json
 import math
 import os
+import queue
 import re
+import select
+import selectors
 import shutil
+import signal
+import socket
 import sqlite3
+import struct
 import tempfile
+import threading
+import time
 from itertools import product
 from collections import deque
 from contextlib import closing
@@ -2471,3 +2480,840 @@ class Releases:
                        (channel, offer_id))
         shutil.rmtree(work_path / 'delta' / offer_id, ignore_errors=True)
         return True
+
+
+# ---------------------------------------------------------------------------
+# Online rollout on one long-lived Unix listening socket.
+#
+# RolloutService owns a single AF_UNIX listening socket for the whole context
+# lifetime (it is bound once and never rebound).  Every generation runs the
+# caller's trusted worker module in a fresh operating-system process created
+# with os.fork (the child inherits the caller's import environment and any
+# in-memory test module).  The worker's prepare() receives the exact verified
+# artifact bytes and returns an in-process context; the control thread hands
+# accepted client connections to a generation with SCM_RIGHTS and the worker
+# invokes serve(context, conn) per connection.  replace() calls are serialized
+# and executed on the control thread so all selector/accounting state stays
+# single-threaded.
+# ---------------------------------------------------------------------------
+
+ROLLOUT_REASON_STALE = 'stale_release'
+ROLLOUT_REASON_PREPARE_FAILED = 'prepare_failed'
+ROLLOUT_REASON_PREPARE_TIMEOUT = 'prepare_timeout'
+ROLLOUT_REASON_DRAINING = 'draining'
+
+_ROLLOUT_SOCKET_PATH_MAX_BYTES = 100
+_ROLLOUT_MIN_READY_TIMEOUT = 0.1
+_ROLLOUT_MAX_READY_TIMEOUT = 30.0
+_ROLLOUT_MAX_SESSIONS = 8
+# The kernel accept queue is sized well beyond the guaranteed
+# max_sessions + 1 preparation-window waiters; excess connections may receive
+# normal kernel backpressure.
+_ROLLOUT_LISTEN_BACKLOG_MARGIN = 16
+_ROLLOUT_GRACE_SECONDS = 0.5
+_ROLLOUT_KILL_GRACE_SECONDS = 1.0
+_ROLLOUT_WORKER_WAIT_SECONDS = 30.0
+
+_MODULE_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$')
+
+
+class RolloutDenied(AdmissionDenied):
+    """A rollout generation could not be admitted.
+
+    ``reason`` is a string and is one of:
+
+    * ``stale_release`` -- the channel identity (revision plus actual body
+      SHA-256), its record, or its current endorsements differ between the
+      pre-prepare read view and the fresh final read view.
+    * ``prepare_failed`` -- the worker's ``prepare`` raised, its module could
+      not be imported, or its process exited before reporting ready.
+    * ``prepare_timeout`` -- ``prepare`` did not report ready within
+      ``ready_timeout``.
+    * ``draining`` -- a previous generation is still finishing its old
+      sessions, so admitting another switch would keep three generations
+      alive; the current generation keeps serving.
+    """
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _RolloutGeneration:
+    """One worker process plus its control socket and session accounting."""
+
+    __slots__ = ('pid', 'inbox', 'identity', 'active', 'rxbuf', 'ready',
+                 'error', 'dead', 'draining', 'registered')
+
+    def __init__(self, pid, inbox):
+        self.pid = pid
+        self.inbox = inbox
+        self.identity = None          # (revision, digest) once admitted
+        self.active = 0               # FDs handed out whose serve has not ended
+        self.rxbuf = b''
+        self.ready = False
+        self.error = None
+        self.dead = False
+        self.draining = False
+        self.registered = False
+
+
+class _RolloutCommand:
+    __slots__ = ('event', 'result', 'error')
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.result = None
+        self.error = None
+
+
+def _rollout_close_inherited_fds(keep_fd):
+    """Close descriptors inherited across fork except stdio and the inbox."""
+    try:
+        names = os.listdir('/proc/self/fd')
+    except OSError:
+        return
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd in (0, 1, 2, keep_fd):
+            continue
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _rollout_worker_send(inbox, message):
+    payload = (json.dumps(message, separators=(',', ':')) + '\n').encode('utf-8')
+    inbox.sendall(payload)
+
+
+def _rollout_serve_session(module, context, inbox, send_lock, conn):
+    """Run one assigned connection in a worker thread; always release slot."""
+    try:
+        module.serve(context, conn)
+    except Exception:
+        # A broken serve must not tear down the generation; the connection is
+        # closed in ``finally`` and the control process is told the slot free.
+        try:
+            import traceback
+            traceback.print_exc()
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        try:
+            with send_lock:
+                _rollout_worker_send(inbox, {'t': 'done'})
+        except OSError:
+            pass
+
+
+def _rollout_worker_main(inbox_fd, channel, revision, digest, data, module_name):
+    """Entry point executed in the forked worker process; never returns."""
+    _rollout_close_inherited_fds(inbox_fd)
+    inbox = socket.socket(fileno=inbox_fd)
+    send_lock = threading.Lock()
+    serve_threads = []
+    try:
+        module = importlib.import_module(module_name)
+        context = module.prepare(channel, revision, digest, data)
+        _rollout_worker_send(inbox, {'t': 'ready', 'pid': os.getpid()})
+    except BaseException as exc:  # import or prepare failure -> prepare_failed
+        try:
+            _rollout_worker_send(inbox, {'t': 'error', 'repr': repr(exc)})
+        except OSError:
+            pass
+        os._exit(1)
+
+    stopping = False
+    while not stopping:
+        try:
+            received, ancdata, _flags, _addr = inbox.recvmsg(64, 512)
+        except OSError:
+            break
+        if not received and not ancdata:
+            break  # control end closed
+        if ancdata:
+            for _level, kind, fddata in ancdata:
+                if kind != socket.SCM_RIGHTS:
+                    continue
+                for offset in range(0, len(fddata) - (len(fddata) % 4), 4):
+                    client_fd = struct.unpack('i', fddata[offset:offset + 4])[0]
+                    conn = socket.socket(fileno=client_fd)
+                    thread = threading.Thread(
+                        target=_rollout_serve_session,
+                        args=(module, context, inbox, send_lock, conn),
+                        name='rollout-serve', daemon=True)
+                    thread.start()
+                    serve_threads.append(thread)
+        if b'Q' in received:
+            # Draining request: stop taking new FDs and wait for every session
+            # already assigned to finish before the process exits.
+            stopping = True
+            break
+
+    for thread in serve_threads:
+        thread.join()
+    try:
+        inbox.close()
+    except OSError:
+        pass
+    os._exit(0)
+
+
+class RolloutService:
+    """Serve one channel's signed artifact over a stable Unix socket and
+    perform serial online generation switches.
+
+    Usage::
+
+        with RolloutService(releases, 'edge', '/tmp/edge.sock', 'edge_worker',
+                            max_sessions=2, ready_timeout=5.0) as service:
+            revision, digest = service.replace()   # admit current catalog
+            ...
+
+    The listening path is bound once when entering the context and is never
+    rebound by ``replace``.  Failed candidates leave the previous generation
+    in service; on clean exit all client connections held by the control
+    process are closed, every worker process is reaped and the socket path
+    created by this service is removed.
+    """
+
+    def __init__(self, releases, channel, socket_path, worker_module, *,
+                 max_sessions=2, ready_timeout=5.0):
+        if not isinstance(releases, Releases):
+            raise ValueError('releases must be a Releases instance')
+        self._releases = releases
+        # _check_text enforces nonempty str and <= 128 UTF-8 bytes, matching
+        # both the channel and worker_module limits.
+        self._channel = _check_text(channel, 'channel')
+        self._worker_module = _check_text(worker_module, 'worker_module')
+        if _MODULE_NAME_RE.fullmatch(self._worker_module) is None:
+            raise ValueError('worker_module must be a dotted Python module name')
+
+        try:
+            raw_path = os.fspath(socket_path)
+        except TypeError as exc:
+            raise ValueError('socket_path must be a filesystem path') from exc
+        if isinstance(raw_path, bytes):
+            socket_path_bytes = bytes(raw_path)
+        elif isinstance(raw_path, str):
+            socket_path_bytes = os.fsencode(raw_path)
+        else:
+            raise ValueError('socket_path must be a str, bytes or path-like')
+        if (not socket_path_bytes
+                or len(socket_path_bytes) > _ROLLOUT_SOCKET_PATH_MAX_BYTES):
+            raise ValueError(
+                f'socket_path must encode to 1..{_ROLLOUT_SOCKET_PATH_MAX_BYTES} bytes')
+        parent = os.path.dirname(socket_path_bytes) or b'.'
+        if not os.path.isdir(parent):
+            raise ValueError('socket_path parent directory must exist')
+        if os.path.lexists(socket_path_bytes):
+            raise ValueError('socket_path must not already exist or be in use')
+        self._socket_path = socket_path_bytes
+
+        # ``type is int`` deliberately rejects bool (bool is an int subclass).
+        if type(max_sessions) is not int or not 1 <= max_sessions <= _ROLLOUT_MAX_SESSIONS:
+            raise ValueError(
+                f'max_sessions must be an integer from 1 to {_ROLLOUT_MAX_SESSIONS}')
+        if isinstance(ready_timeout, bool) or not isinstance(ready_timeout, (int, float)):
+            raise ValueError('ready_timeout must be a finite number of seconds')
+        if (not math.isfinite(ready_timeout)
+                or not _ROLLOUT_MIN_READY_TIMEOUT <= ready_timeout
+                <= _ROLLOUT_MAX_READY_TIMEOUT):
+            raise ValueError(
+                f'ready_timeout must be a finite number between '
+                f'{_ROLLOUT_MIN_READY_TIMEOUT} and {_ROLLOUT_MAX_READY_TIMEOUT} seconds')
+        self._max_sessions = max_sessions
+        self._ready_timeout = float(ready_timeout)
+
+        self._entered = False
+        self._closed = False
+        self._call_lock = threading.Lock()
+        self._cmd_queue = None
+        self._control_thread = None
+        self._active_cmd = None
+        self._selector = None
+        self._listen = None
+        self._listen_registered = False
+        self._pending = deque()
+        self._current = None
+        self._draining = None
+        self._candidate = None
+        self._gate_open = False
+        self._stopping = False
+        self._shutdown_done = None
+        self._shutdown_error = None
+        self._control_fatal = None
+
+    # -- context manager ---------------------------------------------------
+
+    def __enter__(self):
+        if self._entered:
+            raise RuntimeError('a RolloutService instance can only be entered once')
+        self._entered = True
+
+        # First verification: revision, body and endorsements in one fresh
+        # real SQLite read view, using this Releases instance's Policy,
+        # proof rule and MAX_BYTES.  No socket or process exists yet.
+        revision, data, digest = self._verify_catalog()
+
+        listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound = False
+        try:
+            listen.bind(self._socket_path)
+            bound = True
+            listen.listen(self._max_sessions + _ROLLOUT_LISTEN_BACKLOG_MARGIN)
+            listen.setblocking(False)
+        except BaseException:
+            listen.close()
+            # Only remove the path when our own bind created it; a bind
+            # failure on an existing path must not delete another socket.
+            if bound:
+                self._unlink_socket()
+            raise
+        self._listen = listen
+
+        gen = self._spawn_worker(revision, data, digest)
+        try:
+            self._wait_startup_ready(gen)
+            # The final judgment uses a brand-new read view; anything
+            # published during prepare decides this first admission too.
+            frev, _fdata, fdigest = self._verify_catalog()
+        except BaseException:
+            self._destroy_generation(gen)
+            self._close_listen_and_unlink()
+            raise
+        if (frev, fdigest) != (revision, digest):
+            self._destroy_generation(gen)
+            self._close_listen_and_unlink()
+            raise RolloutDenied(ROLLOUT_REASON_STALE)
+
+        gen.identity = (frev, fdigest)
+        self._current = gen
+        self._gate_open = True
+        self._cmd_queue = queue.Queue()
+        self._shutdown_done = threading.Event()
+        self._control_thread = threading.Thread(
+            target=self._control_main, name='rollout-control', daemon=True)
+        self._control_thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        """Stop the service: close held connections, reap workers, unlink."""
+        if not self._entered or self._closed:
+            return
+        self._closed = True
+        if self._cmd_queue is not None and self._control_thread is not None:
+            with self._call_lock:
+                try:
+                    self._cmd_queue.put_nowait(('stop', _RolloutCommand()))
+                except queue.Full:
+                    pass
+                if self._shutdown_done is not None:
+                    self._shutdown_done.wait(
+                        timeout=max(10.0, self._ready_timeout + 5.0))
+                self._control_thread.join(timeout=5.0)
+        if self._shutdown_error is not None:
+            raise self._shutdown_error
+
+    # -- public rollout entry ---------------------------------------------
+
+    def replace(self):
+        """Admit the current catalog artifact as a new generation.
+
+        Returns ``(revision, digest)`` for the identity actually in service.
+        A catalog with no record or a refused endorsement raises the original
+        ``KeyError``/``AdmissionDenied`` before any candidate is started.
+        Candidate failure/timeout/final-staleness raises
+        ``RolloutDenied``; the previous generation keeps serving.
+        """
+        if not self._entered:
+            raise RuntimeError('RolloutService is not entered')
+        if self._closed:
+            raise RuntimeError('RolloutService is closed')
+        with self._call_lock:
+            if (self._control_thread is None
+                    or not self._control_thread.is_alive()):
+                raise RuntimeError('RolloutService control loop is not running')
+            cmd = _RolloutCommand()
+            self._cmd_queue.put(('replace', cmd))
+            cmd.event.wait()
+            if cmd.error is not None:
+                raise cmd.error
+            return cmd.result
+
+    # -- catalog verification ---------------------------------------------
+
+    def _verify_catalog(self):
+        """Verify one channel in a single fresh SQLite read view.
+
+        Returns ``(revision, data, sha256-lower-hex)``.  Missing active
+        record raises ``KeyError(channel)`` exactly like ``Releases.read``;
+        policy refusal raises the instance Policy's original
+        ``AdmissionDenied``.
+        """
+        releases = self._releases
+        policy = releases._policies[self._channel]
+        db = releases._connect(timeout=2)
+        try:
+            # Explicit read transaction: all three columns (and the
+            # active_meta/active pair for delta-activated channels) share one
+            # WAL snapshot.
+            db.execute('BEGIN')
+            current = Releases._current_identity(db, self._channel)
+            if current is None:
+                raise KeyError(self._channel)
+            revision, data, proofs_json = current
+            if len(data) > MAX_BYTES:
+                raise AdmissionDenied('artifact exceeds byte limit')
+            evidence = json.loads(proofs_json)
+            policy.verify(self._channel, revision, data, evidence)
+        finally:
+            db.close()
+        digest = hashlib.sha256(data).hexdigest()
+        return revision, data, digest
+
+    # -- process management ------------------------------------------------
+
+    def _spawn_worker(self, revision, data, digest):
+        parent_inbox, child_inbox = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_STREAM)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                parent_inbox.close()
+                child_fd = child_inbox.detach()
+            except BaseException:
+                os._exit(127)
+            _rollout_worker_main(
+                child_fd, self._channel, revision, digest, data,
+                self._worker_module)
+            os._exit(127)  # the worker main always exits itself
+        # Parent process.
+        child_inbox.close()
+        return _RolloutGeneration(pid, parent_inbox)
+
+    @staticmethod
+    def _reap_generation(gen):
+        """Non-blocking reap; return True once the process has exited.
+
+        EOF on the control socket marks the generation dead from the I/O
+        side, but the child is only actually reaped here via waitpid so that
+        ``os.kill(pid, 0)`` afterwards reports the process gone rather than a
+        zombie.
+        """
+        try:
+            pid, _status = os.waitpid(gen.pid, os.WNOHANG)
+        except ChildProcessError:
+            gen.dead = True
+            return True
+        if pid != 0:
+            gen.dead = True
+            return True
+        return False
+
+    def _kill_generation(self, gen):
+        if not gen.dead:
+            try:
+                os.kill(gen.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                gen.dead = True
+            except OSError:
+                pass
+        try:
+            os.waitpid(gen.pid, 0)
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
+        gen.dead = True
+
+    def _destroy_generation(self, gen):
+        self._kill_generation(gen)
+        try:
+            gen.inbox.close()
+        except OSError:
+            pass
+
+    def _unlink_socket(self):
+        try:
+            os.unlink(self._socket_path)
+        except FileNotFoundError:
+            pass
+
+    def _close_listen_and_unlink(self):
+        if self._listen is not None:
+            try:
+                self._listen.close()
+            except OSError:
+                pass
+            self._listen = None
+            self._listen_registered = False
+        self._unlink_socket()
+
+    def _wait_startup_ready(self, gen):
+        deadline = time.monotonic() + self._ready_timeout
+        while True:
+            if gen.ready:
+                return
+            if gen.error is not None or gen.dead:
+                raise RolloutDenied(ROLLOUT_REASON_PREPARE_FAILED)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RolloutDenied(ROLLOUT_REASON_PREPARE_TIMEOUT)
+            readable, _w, _e = select.select(
+                [gen.inbox], [], [], min(0.05, remaining))
+            if readable:
+                self._read_inbox(gen)
+            self._reap_generation(gen)
+
+    # -- control thread ----------------------------------------------------
+
+    def _control_main(self):
+        try:
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self._listen, selectors.EVENT_READ, 'listen')
+            self._listen_registered = True
+            self._selector.register(
+                self._current.inbox, selectors.EVENT_READ, self._current)
+            self._current.registered = True
+            while not self._stopping:
+                self._pump(0.05)
+                self._process_commands()
+        except BaseException as exc:  # defensive: never hang replace callers
+            self._control_fatal = exc
+            cmd = self._active_cmd
+            if cmd is not None and cmd.error is None and cmd.result is None:
+                cmd.error = exc
+                cmd.event.set()
+        finally:
+            self._shutdown_control()
+
+    def _process_commands(self):
+        while True:
+            try:
+                kind, cmd = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                return
+            if kind == 'stop':
+                self._stopping = True
+                return
+            if kind == 'replace':
+                self._active_cmd = cmd
+                try:
+                    cmd.result = self._do_replace()
+                except Exception as exc:
+                    # Original KeyError/AdmissionDenied/RolloutDenied and
+                    # sqlite/socket errors all reach the caller unchanged.
+                    cmd.error = exc
+                finally:
+                    self._active_cmd = None
+                    cmd.event.set()
+
+    def _pump(self, timeout):
+        """Process ready selector events once, reap and reschedule."""
+        try:
+            events = self._selector.select(timeout)
+        except InterruptedError:
+            events = []
+        for key, _mask in events:
+            if key.fileobj is self._listen:
+                continue  # accepted inside _schedule
+            gen = key.data
+            if isinstance(gen, _RolloutGeneration):
+                self._read_inbox(gen)
+        self._reap_all_generations()
+        self._schedule()
+
+    def _read_inbox(self, gen):
+        try:
+            chunk = gen.inbox.recv(65536)
+        except OSError:
+            gen.dead = True
+            return
+        if not chunk:
+            gen.dead = True
+            return
+        gen.rxbuf += chunk
+        while b'\n' in gen.rxbuf:
+            line, gen.rxbuf = gen.rxbuf.split(b'\n', 1)
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            kind = message.get('t')
+            if kind == 'ready':
+                gen.ready = True
+            elif kind == 'error':
+                gen.error = message.get('repr', 'worker prepare failed')
+            elif kind == 'done' and gen.active > 0:
+                gen.active -= 1
+
+    def _reap_all_generations(self):
+        for gen in (self._candidate, self._current, self._draining):
+            if gen is not None:
+                self._reap_generation(gen)
+        # Retire a draining generation only once waitpid has actually reaped
+        # it; inbox EOF can be observed in the brief window between the
+        # worker closing its control socket and calling exit.
+        if self._draining is not None and self._reap_generation(self._draining):
+            self._retire_generation(self._draining)
+            self._draining = None
+
+    def _retire_generation(self, gen):
+        if self._selector is not None and gen.registered:
+            try:
+                self._selector.unregister(gen.inbox)
+            except (KeyError, ValueError, OSError):
+                pass
+            gen.registered = False
+        try:
+            gen.inbox.close()
+        except OSError:
+            pass
+
+    def _total_active(self):
+        total = 0
+        for gen in (self._current, self._draining, self._candidate):
+            if gen is not None:
+                total += gen.active
+        return total
+
+    def _schedule(self):
+        """Dispatch held connections and accept new ones under both caps."""
+        target = self._current if self._gate_open else None
+        while (target is not None and self._pending
+               and self._total_active() < self._max_sessions):
+            conn = self._pending.popleft()
+            self._dispatch(target, conn)
+        # Held-but-undispatched connections are themselves bounded by
+        # max_sessions; excess clients remain in the kernel listen queue and
+        # may experience backpressure.
+        while len(self._pending) < self._max_sessions:
+            try:
+                conn, _addr = self._listen.accept()
+            except BlockingIOError:
+                break
+            self._pending.append(conn)
+        self._update_listen_interest()
+
+    def _update_listen_interest(self):
+        if self._selector is None or self._listen is None:
+            return
+        want = len(self._pending) < self._max_sessions
+        if want and not self._listen_registered:
+            self._selector.register(self._listen, selectors.EVENT_READ, 'listen')
+            self._listen_registered = True
+        elif not want and self._listen_registered:
+            try:
+                self._selector.unregister(self._listen)
+            except (KeyError, ValueError, OSError):
+                pass
+            self._listen_registered = False
+
+    def _dispatch(self, gen, conn):
+        client_fd = conn.fileno()
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                      struct.pack('i', client_fd))]
+        gen.inbox.sendmsg([b'F'], ancillary)
+        gen.active += 1
+        # The FD is duplicated into the worker; this process's copy is no
+        # longer needed and closing it does not affect the handed connection.
+        conn.close()
+
+    def _send_quit(self, gen):
+        try:
+            gen.inbox.sendall(b'Q')
+        except OSError:
+            pass
+
+    def _discard_candidate(self, cand):
+        if self._selector is not None and cand.registered:
+            try:
+                self._selector.unregister(cand.inbox)
+            except (KeyError, ValueError, OSError):
+                pass
+            cand.registered = False
+        self._kill_generation(cand)
+        try:
+            cand.inbox.close()
+        except OSError:
+            pass
+
+    def _do_replace(self):
+        # Step 1: verify the catalog from a fresh read view.  KeyError and
+        # AdmissionDenied (and sqlite errors) propagate untouched; no
+        # candidate is started and the gate/service state is unchanged.
+        revision, data, digest = self._verify_catalog()
+
+        current = self._current
+        if current is not None and current.identity == (revision, digest):
+            return revision, digest
+
+        # At most one draining old generation plus the current generation.
+        self._reap_all_generations()
+        if self._draining is not None and not self._draining.dead:
+            raise RolloutDenied(ROLLOUT_REASON_DRAINING)
+
+        # Step 2: pause assignment of new sessions BEFORE starting the
+        # candidate.  Already assigned sessions keep running in the old gen.
+        self._gate_open = False
+        cand = None
+        try:
+            self._schedule()
+            cand = self._spawn_worker(revision, data, digest)
+            self._candidate = cand
+            self._selector.register(cand.inbox, selectors.EVENT_READ, cand)
+            cand.registered = True
+
+            deadline = time.monotonic() + self._ready_timeout
+            while True:
+                if cand.ready:
+                    break
+                if cand.error is not None or cand.dead:
+                    raise RolloutDenied(ROLLOUT_REASON_PREPARE_FAILED)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RolloutDenied(ROLLOUT_REASON_PREPARE_TIMEOUT)
+                self._pump(min(0.05, remaining))
+
+            # Step 3: final admission judgment from a NEW real read view.
+            try:
+                frev, _fdata, fdigest = self._verify_catalog()
+            except (KeyError, AdmissionDenied):
+                raise RolloutDenied(ROLLOUT_REASON_STALE)
+            if (frev, fdigest) != (revision, digest):
+                raise RolloutDenied(ROLLOUT_REASON_STALE)
+        except RolloutDenied:
+            if cand is not None:
+                self._discard_candidate(cand)
+                self._candidate = None
+            # Reopen the gate to the still-serving previous generation and
+            # hand the waiting connections to it.
+            self._gate_open = True
+            self._schedule()
+            raise
+        except BaseException:
+            # sqlite/socket/OS errors propagate as the original exception;
+            # the candidate (if started) is cleaned and the old service
+            # remains available.
+            if cand is not None:
+                self._discard_candidate(cand)
+                self._candidate = None
+            self._gate_open = True
+            self._schedule()
+            raise
+
+        # Step 4: admit.  The previous current generation becomes the single
+        # draining generation and is asked to exit after its sessions end.
+        cand.identity = (frev, fdigest)
+        old = self._current
+        if old is not None:
+            old.draining = True
+            self._draining = old
+            self._send_quit(old)
+        self._current = cand
+        self._candidate = None
+        self._gate_open = True
+        self._schedule()
+        return frev, fdigest
+
+    def _shutdown_control(self):
+        errors = []
+        self._stopping = True
+        self._gate_open = False
+
+        # Connections accepted by the control process but never assigned are
+        # service connections and are closed immediately.
+        for conn in self._pending:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._pending.clear()
+
+        generations = [g for g in (self._candidate, self._current, self._draining)
+                      if g is not None]
+        for gen in generations:
+            self._send_quit(gen)
+
+        # Give workers a short graceful window to finish assigned sessions.
+        graceful_deadline = time.monotonic() + _ROLLOUT_GRACE_SECONDS
+        for gen in generations:
+            while not gen.dead and time.monotonic() < graceful_deadline:
+                if self._reap_generation(gen):
+                    break
+                time.sleep(0.02)
+
+        # SIGTERM survivors, then SIGKILL any that ignore it; always reap.
+        for gen in generations:
+            if not gen.dead:
+                try:
+                    os.kill(gen.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    gen.dead = True
+                except OSError:
+                    pass
+        term_deadline = time.monotonic() + _ROLLOUT_KILL_GRACE_SECONDS
+        for gen in generations:
+            while not gen.dead and time.monotonic() < term_deadline:
+                if self._reap_generation(gen):
+                    break
+                time.sleep(0.02)
+        for gen in generations:
+            if not gen.dead:
+                try:
+                    os.kill(gen.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    pass
+            self._kill_generation(gen)
+            if self._selector is not None and gen.registered:
+                try:
+                    self._selector.unregister(gen.inbox)
+                except (KeyError, ValueError, OSError):
+                    pass
+                gen.registered = False
+            try:
+                gen.inbox.close()
+            except OSError:
+                pass
+
+        if self._selector is not None:
+            try:
+                self._selector.close()
+            except OSError as exc:
+                errors.append(exc)
+            self._selector = None
+        if self._listen is not None:
+            try:
+                self._listen.close()
+            except OSError as exc:
+                errors.append(exc)
+            self._listen = None
+            self._listen_registered = False
+        try:
+            os.unlink(self._socket_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append(exc)
+
+        self._shutdown_error = errors[0] if errors else None
+        if self._shutdown_done is not None:
+            self._shutdown_done.set()

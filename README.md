@@ -14,6 +14,7 @@ python3 -m venv .venv
 .venv/bin/python -B delta_example.py
 .venv/bin/python -B recovery_example.py
 .venv/bin/python -B rollback_example.py
+.venv/bin/python -B rollout_min_example.py
 ```
 
 ```text
@@ -522,3 +523,118 @@ except ImageDenied as denied:
 - `read_slot` 抛 `OSError`（介质离线、读失败）时原样向上传播：由现场重试或更换介质，不要当作内容错误。
 - 槽返回长度不对或数据与描述不符时报 `image_mismatch` 且不返回部分结果：此时介质已损坏，应改用另一副本或重新部署；恢复正常槽后可用新的 `MountedImage` 实例继续读取。
 - 描述只含摘要与槽路由，不含正文，可安全随镜像一起分发；正文与任何可还原编码都只在镜像槽里。
+
+## 边缘发布目录的本机服务在线换代（`RolloutService`）
+
+边缘节点从 `Releases` 目录读取已签署配置，用独立工作进程在一个本机 Unix 流式套接字上服务；更新配置时，已经分给旧进程的会话可能还在发送请求。`RolloutService` 增加一个在线换代入口：同一个监听套接字从首次成功启动用到关闭、绝不重新绑定；新配置只有在候选进程 `prepare` 成功、且最终从**新的真实 SQLite 读视图**核验目录仍批准这份实际配置后才接手新会话。候选失败时值班人员继续使用旧服务，客户端在原连接上收到首请求答复。目标环境为 Linux + Python 3.11+ + 标准库 + 本地 SQLite WAL，无第三方包。
+
+### 入口与参数
+
+```python
+from admission import RolloutService, RolloutDenied
+
+with RolloutService(releases, channel, socket_path, worker_module,
+                    *, max_sessions=2, ready_timeout=5.0) as service:
+    revision, digest = service.replace()
+```
+
+- `releases`：运行中的 `Releases` 实例；核验沿用它的 `Policy`、`proof` 规则与 `MAX_BYTES`。
+- `channel`：非空 `str`，UTF-8 ≤ 128 字节。
+- `socket_path`：父目录已存在、当前不存在且未被占用的 AF_UNIX 路径，编码后 ≤ 100 字节；进入 `with` 时绑定监听，正常退出时删除本次建立的路径。
+- `worker_module`：调用环境可导入的可信 Python 模块名（点分标识符，≤ 128 UTF-8 字节）；第一代与每次候选都是一个新的操作系统进程，按同一模块名导入。
+- `max_sessions`：`type is int` 且取 1..8，布尔不接受；`ready_timeout`：有限数值取 0.1..30 秒，布尔/NaN/Inf 不接受。非法参数一律 `ValueError`。
+
+### 工作模块契约（`prepare` / `serve`）
+
+模块只需提供两个函数；仓库内 `rollout_worker_example.py` 是带行协议与确定性验收钩子的参考实现，`rollout_min_example.py` 可直接运行：
+
+```python
+# rollout_worker.py —— 调用方提供的可信工作模块
+import os
+import json
+
+def prepare(channel, revision, digest, data):
+    # data 就是本次核验通过的实际配置 bytes（<= MAX_BYTES）。
+    # 正常返回上下文即“准备成功”信号，服务随后做最终目录核验并决定准入。
+    # prepare 抛异常 / 进程在返回前退出 -> replace 报 prepare_failed；
+    # 超过 ready_timeout 仍未返回 -> prepare_timeout（候选被清理）。
+    return {'pid': os.getpid(), 'revision': revision, 'digest': digest}
+
+def serve(context, conn):
+    # conn 是一条已经分给本代的阻塞 socket.socket；可在同一连接上处理多个
+    # 请求；多条连接可能并发分给本代，模块可自行用线程并发使用 context。
+    stream = conn.makefile('rwb')
+    for line in stream:
+        req = json.loads(line)
+        stream.write((json.dumps({
+            'pid': context['pid'], 'rev': context['revision'],
+            'digest': context['digest'], 'ok': True}) + '\n').encode())
+        stream.flush()
+    # serve 返回或抛异常后，服务关闭该连接并释放一个会话名额。
+```
+
+服务与每代工作进程之间用一条 `socketpair` 控制通道：`prepare` 返回后工作进程发 `ready`；客户端连接经 `SCM_RIGHTS` 把已接受的 FD 交给被选中的代；`serve` 结束后工作进程回 `done` 释放名额；换代时旧代收到 `Q`，等原有会话结束后自行退出并被回收。
+
+### 换代判定与 `RolloutDenied`
+
+`replace()` 由服务控制线程串行执行，返回当前在役身份 `(revision, digest)`，`digest` 为实际正文的 SHA-256 小写十六进制：
+
+1. 开始时在**一个显式开启的 SQLite 读事务**里取该通道的修订、实际正文与完整背书（旧格式 `active` 行与差分激活的 `active_meta`+`active` 都经 `Releases._current_identity` 同一快照），用本实例 `Policy` 按原 `proof` 核验。缺记录抛原 `KeyError(channel)`，背书被拒抛原 `AdmissionDenied`；二者都发生在启动候选之前，现有服务不受影响。
+2. 目录身份与当前工作进程身份相同 → 直接返回该 `(revision, digest)`，不启动候选。
+3. 已存在一个仍在排空的旧代（全服务最多“当前代 + 一个等候旧会话结束的旧代”共两代）而本次要切到另一个身份 → `RolloutDenied('draining')`，当前代照常服务。
+4. **先暂停新会话分配**，再 fork 候选；核验字节经 fork 内存直接交给 `prepare`。准备期间不持有任何 SQLite 事务或写锁，独立 `Releases` 实例可完成普通 `publish`。
+5. 候选 `prepare` 返回后，从**一个全新的真实 SQLite 读视图**重新核验；当前身份不同、记录消失或当前背书被拒 → `RolloutDenied('stale_release')`。最终核验时刻决定准入，之后的发布由下一次 `replace` 处理。
+6. 准备抛异常或进程返回前退出 → `prepare_failed`；超过 `ready_timeout` → `prepare_timeout`。候选失败/超时/被拒都杀掉并回收进程、关闭其控制连接；闸门重新打开，此前停放的连接仍分给旧代。SQLite 与套接字错误按原异常传播，失败保持既有服务可用。首次启动失败同样清理本次建立的监听路径与进程。
+
+`RolloutDenied(AdmissionDenied)` 只带字符串属性 `.reason`：`stale_release`、`prepare_failed`、`prepare_timeout`、`draining`。调用方处理范式：
+
+```python
+import hashlib
+try:
+    revision, digest = service.replace()
+except KeyError:
+    pass  # 目录暂无该通道记录：检查发布链路，旧服务继续
+except AdmissionDenied:
+    pass  # 本实例 Policy 拒绝当前背书（如签名者被吊销）：更换 Policy/重签后重试
+except RolloutDenied as denied:
+    if denied.reason == 'stale_release':
+        rev, data = releases.read(channel)          # 取准备窗口后的当前真实身份
+        revision, digest = service.replace()         # 以当前正文重新发起换代
+    elif denied.reason == 'draining':
+        pass                                        # 等旧长连接结束、旧代回收后重试
+    else:
+        pass                                        # prepare_failed/timeout：排查工作模块，旧服务仍在
+```
+
+### 同一监听地址上的会话交付与名额
+
+- 监听套接字在进入 `with` 时 `bind`+`listen` 一次，换代不重绑；客户端从首次启动到关闭始终连同一路径。
+- 换代开始准备候选前暂停分配新会话，直到选定继续服务的进程；候选准入前收不到任何客户端 FD、也不消费首请求。准备窗口内已连上的连接停在服务的有界队列或内核监听队列（backlog = `max_sessions + 16`，保证监听队列起初为空时至少容纳 `max_sessions + 1` 条已连接等待连接；超出的客户端可被内核背压）。
+- 准入成功后，只把此前未分配及随后到达的连接分给新代；拒绝时这些连接全部分回旧代。每个连接的 FD 只经 `SCM_RIGHTS` 交付一次，首请求不丢失、不重复、不错投；已分给旧代的连接及其后续请求始终归属旧进程。
+- 名额：从一次 `serve` 开始到结束计一个会话；“服务已从内核接受但尚未分给 `serve`”的连接另计有界停放队列；新旧进程合计的活跃会话与停放连接分别都不超过 `max_sessions`，同一连接只计一次，尚在内核监听队列的不计。旧代未结束的会话仍占全服务名额（跨两代合计）。
+- 旧代处理完原有会话后退出并被回收；正常退出 `with` 时关闭停放连接、回收全部服务进程并删除本次建立的套接字路径。运行中当前工作进程突然退出的恢复不在本入口范围内。
+
+### 可直接运行的最小本地示例
+
+`python3 -B rollout_min_example.py`（在含 `admission.py` 与 `rollout_worker_example.py` 的仓库目录运行；也支持 `python3 -I /绝对路径/rollout_min_example.py` 与任意 cwd）。示例用文件钩子制造确定性 prepare 停点，串起：v1 启动并由旧 PID 应答 → 候选停点期间用独立 `Releases` 发布同修订名、同长度、不同正文且重新签署的 v2 → 放行后得到 `stale_release`，已发送首请求的等待连接仍由旧 PID 答复 → 只对目录当前正文再次 `replace` 成功，新连接归新 PID、原连接换代后仍归旧 PID → 退出后套接字路径删除。最近一次真实运行输出（PID 随进程变化，夹具字节的摘要固定）：
+
+```text
+[启动] 旧进程 PID=1070 rev=v1 digest=8bf042d67979ea50
+[拒绝] candidate PID=1074 被拒: RolloutDenied.reason=stale_release
+[目录] 当前实际身份=(v2, 4f3afdc1a4801fa2ddaf55ee27eae6c2661b44758288987cc758ba0c8cf5ff3a)
+[等待连接] 未重连即收到旧进程 PID=1070 对 tag=wait-stale 的答复
+[换代成功] replace()=(v2, 4f3afdc1a4801fa2...) 新进程 PID=1076
+[新连接] 由新进程 PID=1076 交付 rev=v2 digest=4f3afdc1a4801fa2
+[原连接] 换代后答复仍来自旧进程 PID=1070
+[退出] with 结束后套接字路径存在? False
+ROLLOUT MIN EXAMPLE OK
+```
+
+### 任务书两场景真实入口验收
+
+`python3 -B /workspace/verify/acceptance_rollout.py`（`python3 -I` 亦可；完整中文输出留存于 `/workspace/verify/acceptance_rollout.output.txt`）以 `max_sessions=2` 走真实入口断言两场景。最近一次实跑的简短中文观察：
+
+- 场景 1（候选 prepare 停点中直接退出）：准备期间第一条旧连接仍由旧进程 **PID=1249** 答复；三条新连接的不同首请求均未交付（服务计数 `active=1 pending=2`）；候选 **PID=1253** 直接退出后 `replace` 报 `prepare_failed`，候选进程被回收且 `served.log` 中候选零会话；三条新连接无需重连各收到旧进程对原首请求的一次答复，PID 序列 `[1249, 1249, 1249]`（候选退出后首请求返回 PID=**1249**）。再保留一条 hold 新会话占满 2 个名额后，另一条会话在名额释放后才进入并得到 PID=1249 答复；按实际连接核对的未分配额度与白盒计数一致。
+- 场景 2（同修订异字节）：第二候选 **PID=1260** 的预备身份为 `(v2, 10dc800296b42591…)`；准备期间独立 `Releases` 完成同修订名 `v2`、同长度、不同正文并重新签署的发布，目录实际摘要为 `4189c86a3d170680701fe733ef25b7af97ae1fb1aa6d4a11e2b3b5ccf7d5ae46`；放行 prepare 后报 `stale_release`，保留的等待连接仍由旧 PID=1249 交付，候选零会话并被清理。随后只对目录当前正文发起换代，`replace()` 返回 `('v2', 4189c86a…)`、新进程 **PID=1262**，新进程实际使用正文摘要与目录一致；三条等待连接的答复 PID 序列 `[1262, 1262, 1262]`；第一条旧连接换代后的答复仍来自旧进程 **PID=1249**；跨两代合计 `active(旧=1, 新=1)=2`，旧连接名额仍计入全服务上限；旧连接关闭后旧进程 PID=1249 实际退出并被回收；换代前后监听套接字 `fd=3 inode=8469943` 保持同一对象。`with` 退出后监听路径删除，所有工作进程回收。
+
+回归：`python3 -B -m unittest` 共 130 个用例全部通过（原 115 个 + `test_rollout.py` 15 个）；`demo.py`、`delta_example.py`、`batch_example.py`、`recovery_example.py`、`rollback_example.py`、`image_min.py`、`acceptance_image.py` 均实跑通过；原有 `publish`/`read`、差分激活活动格式、批次、恢复、回滚与镜像接口的行为保持兼容。
