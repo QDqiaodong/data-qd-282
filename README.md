@@ -4,7 +4,7 @@
 
 `Releases.read` applies the policy supplied to that reader to the stored artifact and evidence before returning its revision and bytes. An operator can reopen with revised policy and immediately stop a reader from distributing artifacts supported by revoked signers. An admitted artifact is limited to 1 MiB. Each reader owns its policy snapshot. Coordinating rollout to multiple readers is the application's responsibility. HMAC proofs are for a trusted symmetric-key deployment where the verifier holds signing keys. There is no third-party nonrepudiation. The demo uses synthetic bytes and deliberately public fixture keys in a temporary database.
 
-Python 3.9+ and its standard library for the original `publish`/`read` path; the delta entry points below were exercised on Python 3.11 with the stdlib `sqlite3` (SQLite 3.40, Linux local 4 KiB-page WAL). The `read_batch` batch entry targets and was acceptance-tested on Python 3.11+ with the same standard library and local WAL. No packages to install.
+Python 3.9+ and its standard library for the original `publish`/`read` path; the delta entry points below were exercised on Python 3.11 with the stdlib `sqlite3` (SQLite 3.40, Linux local 4 KiB-page WAL). The offline-recovery entries target and were acceptance-tested on Python 3.11+ with the same standard library and local WAL. The `read_batch` batch entry targets and was acceptance-tested on Python 3.11+ with the same standard library and local WAL. No packages to install.
 
 ```sh
 python3 -m venv .venv
@@ -12,13 +12,97 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B delta_example.py
+.venv/bin/python -B recovery_example.py
 ```
 
 ```text
 served=('v1', b'approved bytes') denied=['modified artifact', 'revoked signer']
 ```
 
-## 差分续传（`receive_delta` / `activate_delta` / `discard_delta`）
+## 离线恢复材料（`capture_recovery` / `repair_active`）
+
+活动正文在边缘节点上可能发生静默损坏，而 `Releases` 目录、修订与背书仍可打开。冷存储只为每组正文保留少量恢复页，故障时每组最多读取两次。`capture_recovery` 在制品完好时制备材料，`repair_active` 在损坏后原地修复同一活动制品；修复期间普通 `publish` 仍可更新目录。
+
+### 制备
+
+`capture_recovery(channel) -> (manifest, recovery_pages)`：
+
+- 从一个固定的 SQLite 读视图取出活动修订、实际正文与存储背书，按本实例 `Policy` 与原有 `proof` 规则核验后才返回；不改目录、不写库。
+- 制品范围：长度 32 KiB 的整数倍，且不超过 `MAX_BYTES`。正文每 4 KiB 一页、每 8 页一组。
+- 每组生成 2 个 4 KiB 恢复页（GF(256) 上的 (10, 8) 纠删码，能还原组内任意两处故障）。`recovery_pages` 是嵌套元组，与 `manifest['recovery_digests']` 逐组逐项对应，每组恰 2 页。1 MiB 制品共 32 组，实际保存 32×2×4 KiB = 256 KiB 恢复字节。
+- `manifest` 是 JSON 可往返字典，只含：`format`（`rs10x8-v1`）、`channel`、`revision`、`size`、`digest`、`attestations`、`data_digests`（正文页摘要列表）、`recovery_digests`（每组的恢复页摘要列表）。清单含摘要和 `size`，不含正文和密钥。
+- 制备时本实例策略拒绝背书 → `RecoveryDenied.reason = 'policy_rejected'`；缺少实例策略或活动记录 → `'missing_channel'`；活动记录超出上述范围 → `ValueError`。
+
+### 修复
+
+`repair_active(manifest, read_recovery) -> (revision, digest)`：
+
+- `read_recovery(group, slot)` 是调用方同步冷存储读取函数（均从零计数），返回 4 KiB `bytes` 或 `None`（缺页）。长度或 SHA-256 与清单不符按损坏处理；冷存储函数抛出的异常原样传播。
+- 从同一读视图读取当前制品与证据：缺活动制品或缺实例策略 → `missing_channel`；修订、长度或完整背书映射与清单不同 → `stale_release`。这两种情况都不访问冷存储。
+- 用清单中 `data_digests` 对实际正文逐页比对定位损坏。修复不会把“修订名相同/长度相同/SQLite 行存在”当作正文完好。
+- 每组损坏的正文页与冷存储缺页/坏页合计至多 2 页时必须恢复全部原始字节；组内 3 页正文损坏、冷存储两次都不可用或还原后整件摘要不符 → `unrecoverable`。
+- 只对含正文坏页的组请求恢复页：完好组零请求；含坏页组最多调用 2 次（失败的读取也计数）；同一序号不重试，坏页之后改取另一序号。
+- 还原后的完整字节必须重新匹配清单整件摘要，并按当前实例 `Policy` 与原 `proof` 规则重新核验；拒绝 → `policy_rejected`。
+- 提交使用 `BEGIN IMMEDIATE`，并再次核对目录中的修订、正文实际摘要与完整背书映射；如果这次修复读取之后它们已变化（例如冷存储读取期间另一实例 `publish` 了新的同修订制品），抛 `stale_release` 并保留当前记录，不覆盖独立发布的新活动制品。
+- 成功只原子替换 `active.contents`；修订、背书与待激活的差分进度保持原样，之后原差分已确认页仍可直接 `activate_delta`。
+- 正文已经完好时也要按当前策略验证并直接返回 `(revision, digest)`：无冷存储读取、无写入；重复修复同样零读取。
+
+参数或清单形状非法（字段集合不符、`size` 不是 32 KiB 整数倍、摘要不是 64 位小写十六进制、`data_digests`/`recovery_digests` 计数不符、每组不是 2 至 4 项等）以及不支持的 `format` 一律 `ValueError`。失败不会留下部分修复。
+
+### 最小可运行例子
+
+仓库内 `recovery_example.py` 覆盖成功修复、坏页重试与零读取重试，`python3 -B recovery_example.py`：
+
+```python
+import hashlib, json, sqlite3, tempfile
+from pathlib import Path
+from admission import Policy, Releases, proof
+
+PAGE, GROUP, CHANNEL = 4096, 8 * 4096, 'edge'
+keys = {'builder': b'B' * 32, 'reviewer': b'R' * 32}
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+root = Path(tempfile.mkdtemp(prefix='recovery-min-'))
+db = root / 'catalog.db'
+data = b''.join(bytes(((p * 131 + i * 17 + 7) & 0xff) for i in range(PAGE))
+                for p in range(16))                      # 64 KiB = 两组
+(root / 'release.bin').write_bytes(data)
+rel = Releases(db, {CHANNEL: Policy(keys, 2)})
+rel.publish(CHANNEL, 'v1', root / 'release.bin',
+            {n: proof(k, CHANNEL, 'v1', sha(data)) for n, k in keys.items()})
+
+manifest, pages = rel.capture_recovery(CHANNEL)         # 完好时制备
+manifest = json.loads(json.dumps(manifest))             # 清单可存成 JSON
+print('saved recovery bytes:',
+      sum(len(p) for group in pages for p in group))    # 2 组 × 2 页 × 4 KiB
+
+damaged = bytearray(data)
+damaged[PAGE:2 * PAGE] = b'\x00' * PAGE                 # 第 1 页损坏
+damaged[11 * PAGE:12 * PAGE] = b'\x00' * PAGE           # 第 11 页损坏
+conn = sqlite3.connect(db)
+conn.execute('UPDATE active SET contents=? WHERE channel=?', (bytes(damaged), CHANNEL))
+conn.commit(); conn.close()
+
+calls = []
+def read_recovery(group, slot):
+    calls.append((group, slot))
+    if (group, slot) == (0, 0):
+        return b'\xff' * PAGE            # 冷页摘要错误 → 改取同组另一序号
+    return pages[group][slot]            # 缺页则返回 None
+
+repaired = Releases(db, {CHANNEL: Policy(keys, 1)})
+print(repaired.repair_active(manifest, read_recovery))  # ('v1', 整件摘要)
+print(calls)                                            # [(0,0),(0,1),(1,0)]
+assert repaired.read(CHANNEL) == ('v1', data)
+```
+
+何时应重新捕获：
+
+- 活动修订名、正文实际字节或完整背书映射任一变化（普通 `publish`、`activate_delta` 等）后，旧清单已不属于当前活动制品，修复会报 `stale_release`；此时应以当前活动制品重新 `capture_recovery`，不要用旧恢复页覆盖。
+- 冷存储中同组恢复页已缺失或损坏到无法在两次读取内凑齐所需页数时，重新制备（或从备份恢复冷存储）后再修复。
+- 修复成功后无需重新捕获即可重试；对已完好制品再次 `repair_active` 不访问冷存储、不写入。
+
+
 
 维护窗口只够发送少量 4 KiB 变更页时，发布方通过可信通道给出一个 `offer`（通道、基准/目标修订名、两份完整制品的 SHA-256、共同长度 `size`、至多 16 个变更页的页号与目标页摘要、至多 32 个目标背书标签）。接收端把已验证页持久化到调用方提供的 `work_dir`，把 `offer` 身份与确认进度保存在同一个 SQLite 目录；激活时用本次实例的 `Policy` 重新核验完整目标字节与目标背书，再在一个提交边界内原子切换。
 
@@ -222,9 +306,10 @@ assert denied.aborts == 0 and not list(denied.spool.glob('*.part'))  # 分配失
 运行与回归：
 
 ```sh
-python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个，共 33 个
+python3 -B -m unittest -v                      # 原 18 个 + test_batch.py 15 个 + test_recovery.py 21 个
 python3 -B demo.py
 python3 -B delta_example.py
 python3 -B batch_example.py
+python3 -B recovery_example.py
 python3 -I /workspace/verify/acceptance_batch.py  # 任务书三场景实跑与 RSS 测量
 ```

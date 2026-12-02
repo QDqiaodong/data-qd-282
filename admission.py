@@ -24,6 +24,23 @@ MAX_BATCH_CHANNELS = 64
 BATCH_WRITE_CHUNK = 64 * 1024
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 
+# Online recovery material.  A recovery group is exactly 8 body pages (32 KiB)
+# and is protected by 2 parity pages; the resulting (10, 8) Reed-Solomon code
+# over GF(256) recovers any two erased shares.  The capture entry only accepts
+# whole groups, so every body page belongs to exactly one group.
+RECOVERY_FORMAT = 'rs10x8-v1'
+RECOVERY_GROUP_PAGES = 8
+RECOVERY_GROUP_SIZE = PAGE_SIZE * RECOVERY_GROUP_PAGES
+RECOVERY_MIN_PAGES = 2
+RECOVERY_MAX_PAGES = 4
+# Parity pages actually produced per group.  The cold-storage budget allows a
+# group to be read at most twice, and the (10, 8) code repairs any two erasures
+# from just the two parity pages; the inventory cap of 4 leaves room for the
+# caller's own extra copies without widening the manifest shape.
+RECOVERY_SLOTS = 2
+RECOVERY_READ_LIMIT = 2
+RECOVERY_MAX_ERRORS = 2
+
 
 class AdmissionDenied(Exception):
     pass
@@ -64,6 +81,32 @@ class DeltaDenied(AdmissionDenied):
         super().__init__(reason)
         self.reason = reason
         self.page = page
+
+
+class RecoveryDenied(AdmissionDenied):
+    """Offline recovery material could not be produced or applied.
+
+    ``reason`` is one of:
+
+    * ``missing_channel`` -- no instance Policy or no active artifact for the
+      requested channel.
+    * ``stale_release`` -- the active revision, length or complete endorsement
+      map no longer matches the recovery manifest (also raised at commit time
+      when the active bytes changed during the repair).
+    * ``unrecoverable`` -- the damage exceeds the recovery guarantee, a cold
+      page cannot be used, or the restored bytes do not match the artifact
+      digest.
+    * ``policy_rejected`` -- this instance's Policy refuses the active
+      endorsements at capture time or the reconstructed candidate after a
+      full restore.
+
+    ``channel`` is the requested channel.
+    """
+
+    def __init__(self, reason, channel=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.channel = channel
 
 
 def proof(key, channel, revision, digest):
@@ -359,6 +402,208 @@ def _lex_min_batch_assignment(plans):
     return assignment
 
 
+# ---------------------------------------------------------------------------
+# Manifest validation and the (10, 8) GF(256) Reed-Solomon recovery code.
+# ---------------------------------------------------------------------------
+
+def _check_recovery_manifest(manifest):
+    """Validate a recovery manifest and return its normalized copy.
+
+    Only the documented fields are permitted.  Structural bindings (page and
+    group counts, digest shapes, size range) are checked here so a tampered,
+    truncated or foreign-format manifest is rejected before any cold read.
+    """
+    if not isinstance(manifest, dict):
+        raise ValueError('manifest must be a dictionary')
+    expected = {'format', 'channel', 'revision', 'size', 'digest',
+                'attestations', 'data_digests', 'recovery_digests'}
+    if set(manifest) != expected:
+        raise ValueError('manifest must contain exactly the documented fields')
+
+    fmt = _check_text(manifest['format'], 'format')
+    if fmt != RECOVERY_FORMAT:
+        raise ValueError(f'unsupported recovery format: {fmt!r}')
+
+    channel = _check_text(manifest['channel'], 'channel')
+    revision = _check_text(manifest['revision'], 'revision')
+    size = manifest['size']
+    if (type(size) is not int or size < RECOVERY_GROUP_SIZE or size > MAX_BYTES
+            or size % RECOVERY_GROUP_SIZE != 0):
+        raise ValueError(
+            'size must be an integer multiple of 32768 between 32768 and MAX_BYTES')
+
+    digest = _check_hex64(manifest['digest'], 'digest')
+
+    attestations = manifest['attestations']
+    if not isinstance(attestations, dict) or len(attestations) > MAX_SIGNERS:
+        raise ValueError('attestations must be a dictionary with at most 32 signers')
+    normalized_attestations = {}
+    for name, tag in attestations.items():
+        _check_text(name, 'attestations signer name')
+        normalized_attestations[name] = _check_hex64(tag, f'attestations[{name!r}]')
+
+    page_count = size // PAGE_SIZE
+    group_count = size // RECOVERY_GROUP_SIZE
+
+    data_digests = manifest['data_digests']
+    if (not isinstance(data_digests, (list, tuple))
+            or len(data_digests) != page_count):
+        raise ValueError(f'data_digests must list exactly {page_count} page digests')
+    normalized_data = [
+        _check_hex64(item, f'data_digests[{index}]')
+        for index, item in enumerate(data_digests)]
+
+    recovery_digests = manifest['recovery_digests']
+    if (not isinstance(recovery_digests, (list, tuple))
+            or len(recovery_digests) != group_count):
+        raise ValueError(f'recovery_digests must list exactly {group_count} groups')
+    normalized_recovery = []
+    for group_no, group in enumerate(recovery_digests):
+        if (not isinstance(group, (list, tuple))
+                or not RECOVERY_MIN_PAGES <= len(group) <= RECOVERY_MAX_PAGES):
+            raise ValueError(
+                f'recovery_digests[{group_no}] must list 2 to 4 slots')
+        normalized_recovery.append([
+            _check_hex64(item, f'recovery_digests[{group_no}][{slot}]')
+            for slot, item in enumerate(group)])
+
+    return {
+        'format': fmt,
+        'channel': channel,
+        'revision': revision,
+        'size': size,
+        'digest': digest,
+        'attestations': normalized_attestations,
+        'data_digests': normalized_data,
+        'recovery_digests': normalized_recovery,
+    }
+
+
+# GF(256) with x^8+x^4+x^3+x^2+1 (0x11d); 2 is primitive, so the exponent
+# table covers all 255 non-zero elements and 2^j for j in 0..9 is distinct.
+_GF_POLY = 0x11D
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_gf_x = 1
+for _gf_i in range(255):
+    _GF_EXP[_gf_i] = _gf_x
+    _GF_LOG[_gf_x] = _gf_i
+    _gf_x <<= 1
+    if _gf_x & 0x100:
+        _gf_x ^= _GF_POLY
+for _gf_i in range(255, 512):
+    _GF_EXP[_gf_i] = _GF_EXP[_gf_i - 255]
+del _gf_x, _gf_i
+
+
+def _gf_mul(a, b):
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _gf_inv(a):
+    return _GF_EXP[255 - _GF_LOG[a]]
+
+
+# Multiplication tables let the hot page loops scale a whole 4 KiB page with
+# ``bytes.translate`` (C speed) and XOR the result as one integer.
+_GF_MUL_TABLES = [
+    bytes(256) if factor == 0 else bytes(
+        _GF_EXP[_GF_LOG[factor] + _GF_LOG[value]] if value else 0
+        for value in range(256))
+    for factor in range(256)
+]
+
+
+def _gf_scale_int(value, factor):
+    if factor == 0:
+        return 0
+    if factor == 1:
+        return value
+    scaled = value.to_bytes(PAGE_SIZE, 'little').translate(_GF_MUL_TABLES[factor])
+    return int.from_bytes(scaled, 'little')
+
+
+# Cauchy matrix for an (n=10, k=8) systematic code: rows 0..7 are the identity
+# and rows 8..9 are 1/(x_s + y_j) with x_s = 2^s and y_j = 2^j.  Distinct x
+# and y sets with no x_s == y_j keep every 8x8 square submatrix invertible, so
+# any two erased shares are recoverable.
+_RECOVERY_COEFFS = []
+for _row in range(RECOVERY_GROUP_PAGES + RECOVERY_MAX_PAGES):
+    if _row < RECOVERY_GROUP_PAGES:
+        _coeffs = [0] * RECOVERY_GROUP_PAGES
+        _coeffs[_row] = 1
+    else:
+        _x = _GF_EXP[_row]
+        _coeffs = [
+            _gf_inv(_x ^ _GF_EXP[column])
+            for column in range(RECOVERY_GROUP_PAGES)]
+    _RECOVERY_COEFFS.append(_coeffs)
+del _row, _coeffs, _x
+
+
+def _recovery_encode(chunk):
+    """Return the two parity pages for one 32 KiB body group."""
+    if len(chunk) != RECOVERY_GROUP_SIZE:
+        raise ValueError('recovery group must be a full 32 KiB')
+    columns = [int.from_bytes(chunk[offset:offset + PAGE_SIZE], 'little')
+               for offset in range(0, RECOVERY_GROUP_SIZE, PAGE_SIZE)]
+    shares = []
+    for row in range(RECOVERY_GROUP_PAGES, RECOVERY_GROUP_PAGES + RECOVERY_SLOTS):
+        coeffs = _RECOVERY_COEFFS[row]
+        parity = 0
+        for column, column_int in enumerate(columns):
+            parity ^= _gf_scale_int(column_int, coeffs[column])
+        shares.append(parity.to_bytes(PAGE_SIZE, 'little'))
+    return shares
+
+
+def _recovery_solve(surviving):
+    """Recover the eight body pages from at most two missing shares.
+
+    ``surviving`` maps share index (0..7 body pages, 8..9 parity) to a 4 KiB
+    ``bytes`` value.  Returns the recovered 8-tuple of body pages, or ``None``
+    when fewer than eight usable shares remain or the matrix is singular.
+    """
+    if len(surviving) < RECOVERY_GROUP_PAGES:
+        return None
+    rows = sorted(surviving)[:RECOVERY_GROUP_PAGES]
+    # All eight body pages are the unknowns; each surviving share contributes
+    # one linear equation (identity row for a body share, Cauchy row for a
+    # parity share).  There is nothing to subtract: a surviving body share is
+    # exactly one of the unknowns, and the selected 8x8 matrix is invertible
+    # for every erasure pair.
+    matrix = [[_RECOVERY_COEFFS[row][column] for column in range(RECOVERY_GROUP_PAGES)]
+              for row in rows]
+    rhs = [int.from_bytes(surviving[row], 'little') for row in rows]
+    # Gauss-Jordan elimination over GF(256); the byte RHS follows each row
+    # operation as a big integer XOR of scaled pages.
+    for pivot in range(RECOVERY_GROUP_PAGES):
+        pivot_row = next((r for r in range(pivot, RECOVERY_GROUP_PAGES)
+                          if matrix[r][pivot]), None)
+        if pivot_row is None:
+            return None
+        if pivot_row != pivot:
+            matrix[pivot], matrix[pivot_row] = matrix[pivot_row], matrix[pivot]
+            rhs[pivot], rhs[pivot_row] = rhs[pivot_row], rhs[pivot]
+        inverse = _gf_inv(matrix[pivot][pivot])
+        if inverse != 1:
+            matrix[pivot] = [_gf_mul(value, inverse) for value in matrix[pivot]]
+            rhs[pivot] = _gf_scale_int(rhs[pivot], inverse)
+        for other in range(RECOVERY_GROUP_PAGES):
+            if other == pivot:
+                continue
+            factor = matrix[other][pivot]
+            if factor == 0:
+                continue
+            matrix[other] = [
+                matrix[other][column] ^ _gf_mul(factor, matrix[pivot][column])
+                for column in range(RECOVERY_GROUP_PAGES)]
+            rhs[other] ^= _gf_scale_int(rhs[pivot], factor)
+    return [value.to_bytes(PAGE_SIZE, 'little') for value in rhs]
+
+
 class Releases:
     def __init__(self, database, policies):
         self.database = Path(database)
@@ -420,6 +665,238 @@ class Releases:
         revision, data, evidence = current
         policy.verify(channel, revision, data, json.loads(evidence))
         return revision, data
+
+    # ------------------------------------------------------------------
+    # Offline recovery material: capture and in-place repair
+    # ------------------------------------------------------------------
+
+    def capture_recovery(self, channel):
+        """Capture offline recovery material for the active artifact.
+
+        Returns ``(manifest, recovery_pages)`` where ``manifest`` round-trips
+        through JSON and ``recovery_pages`` is a nested tuple parallel to
+        ``manifest['recovery_digests']``.  Reading and verification use one
+        pinned SQLite view of the actual artifact; nothing is written.
+        """
+        channel = _check_text(channel, 'channel')
+        policy = self._policies.get(channel)
+        if policy is None:
+            raise RecoveryDenied('missing_channel', channel)
+
+        view = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            view.execute('BEGIN')
+            current = self._current_identity(view, channel)
+            if current is None:
+                raise RecoveryDenied('missing_channel', channel)
+            revision, data, proofs_json = current
+        finally:
+            view.close()
+
+        revision = _check_text(revision, 'revision')
+        size = len(data)
+        if (type(size) is not int or size < RECOVERY_GROUP_SIZE or size > MAX_BYTES
+                or size % RECOVERY_GROUP_SIZE != 0):
+            raise ValueError(
+                f'active artifact size must be a multiple of {RECOVERY_GROUP_SIZE} '
+                f'between {RECOVERY_GROUP_SIZE} and {MAX_BYTES}')
+        try:
+            evidence = json.loads(proofs_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError('stored endorsements are not valid JSON') from exc
+        if not isinstance(evidence, dict) or len(evidence) > MAX_SIGNERS:
+            raise ValueError('active record must carry at most 32 endorsements')
+        attestations = {}
+        for name, tag in evidence.items():
+            _check_text(name, 'attestations signer name')
+            attestations[name] = _check_hex64(tag, f'attestations[{name!r}]')
+
+        try:
+            policy.verify(channel, revision, data, evidence)
+        except AdmissionDenied as exc:
+            raise RecoveryDenied('policy_rejected', channel) from exc
+
+        page_digests = [
+            hashlib.sha256(data[offset:offset + PAGE_SIZE]).hexdigest()
+            for offset in range(0, size, PAGE_SIZE)]
+        recovery_pages = []
+        recovery_digests = []
+        for group_start in range(0, size, RECOVERY_GROUP_SIZE):
+            group_pages = tuple(_recovery_encode(
+                data[group_start:group_start + RECOVERY_GROUP_SIZE]))
+            recovery_pages.append(group_pages)
+            recovery_digests.append(
+                [hashlib.sha256(page).hexdigest() for page in group_pages])
+
+        manifest = {
+            'format': RECOVERY_FORMAT,
+            'channel': channel,
+            'revision': revision,
+            'size': size,
+            'digest': hashlib.sha256(data).hexdigest(),
+            'attestations': attestations,
+            'data_digests': page_digests,
+            'recovery_digests': recovery_digests,
+        }
+        return manifest, tuple(recovery_pages)
+
+    def repair_active(self, manifest, read_recovery):
+        """Repair the active artifact's body in place from offline material.
+
+        ``read_recovery(group, slot)`` is a synchronous cold-storage reader
+        returning a 4 KiB page or ``None``.  The current artifact and its
+        evidence are read from one pinned view; damage is located from the
+        manifest's per-page digests.  At most two cold reads are made for any
+        group that has damaged body pages, and none for an intact group.  The
+        reconstructed body is re-verified with this instance's ``Policy`` and
+        committed atomically only if the catalog row still matches the record
+        read at the start.  Returns ``(revision, digest)``.
+        """
+        if not callable(read_recovery):
+            raise ValueError('read_recovery must be callable')
+        norm = _check_recovery_manifest(manifest)
+        channel = norm['channel']
+        revision = norm['revision']
+        size = norm['size']
+        attestations = norm['attestations']
+
+        policy = self._policies.get(channel)
+        if policy is None:
+            raise RecoveryDenied('missing_channel', channel)
+
+        view = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            view.execute('BEGIN')
+            current = self._current_identity(view, channel)
+            if current is None:
+                raise RecoveryDenied('missing_channel', channel)
+            current_revision, data, proofs_json = current
+        finally:
+            view.close()
+
+        try:
+            stored_evidence = json.loads(proofs_json)
+        except (TypeError, json.JSONDecodeError):
+            raise RecoveryDenied('stale_release', channel) from None
+        if (current_revision != revision or len(data) != size
+                or stored_evidence != attestations):
+            raise RecoveryDenied('stale_release', channel)
+        original_digest = hashlib.sha256(data).hexdigest()
+
+        # Locate body damage strictly from the actual bytes.
+        page_count = size // PAGE_SIZE
+        damaged = [
+            page_no for page_no in range(page_count)
+            if hashlib.sha256(
+                data[page_no * PAGE_SIZE:(page_no + 1) * PAGE_SIZE]).hexdigest()
+            != norm['data_digests'][page_no]]
+
+        if not damaged:
+            if original_digest != norm['digest']:
+                raise RecoveryDenied('unrecoverable', channel)
+            try:
+                policy.verify(channel, revision, data, stored_evidence)
+            except AdmissionDenied as exc:
+                raise RecoveryDenied('policy_rejected', channel) from exc
+            return revision, original_digest
+
+        # The manifest lists two parity pages, so any two damaged body pages
+        # per group are recoverable; three or more are always refused.  Check
+        # this before any cold read so over-budget damage costs no access.
+        damaged_by_group = {}
+        for page_no in damaged:
+            damaged_by_group.setdefault(
+                page_no // RECOVERY_GROUP_PAGES, []).append(page_no)
+        for group_no, pages in damaged_by_group.items():
+            if (len(pages) > RECOVERY_MAX_ERRORS
+                    or len(pages) > len(norm['recovery_digests'][group_no])):
+                raise RecoveryDenied('unrecoverable', channel)
+
+        repaired = bytearray(data)
+        for group_no in sorted(damaged_by_group):
+            pages = damaged_by_group[group_no]
+            slots = norm['recovery_digests'][group_no]
+
+            surviving = {}
+            for offset in range(RECOVERY_GROUP_PAGES):
+                page_no = group_no * RECOVERY_GROUP_PAGES + offset
+                if page_no not in pages:
+                    start = page_no * PAGE_SIZE
+                    surviving[offset] = bytes(data[start:start + PAGE_SIZE])
+
+            # The cold-storage and damage budgets are per group: a body fault
+            # plus a bad or missing cold page counts as two faults, and one
+            # group is read at most twice.  Each distinct slot is requested at
+            # most once.  We need one valid parity page per damaged body page.
+            valid = 0
+            attempted = 0
+            for slot in range(len(slots)):
+                if valid >= len(pages) or attempted >= RECOVERY_READ_LIMIT:
+                    break
+                attempted += 1
+                page = read_recovery(group_no, slot)
+                if (not isinstance(page, (bytes, bytearray))
+                        or len(page) != PAGE_SIZE
+                        or hashlib.sha256(page).hexdigest() != slots[slot]):
+                    # Missing or corrupted cold page counts as one fault.
+                    continue
+                surviving[RECOVERY_GROUP_PAGES + slot] = bytes(page)
+                valid += 1
+            if valid < len(pages):
+                raise RecoveryDenied('unrecoverable', channel)
+
+            recovered = _recovery_solve(surviving)
+            if recovered is None:
+                raise RecoveryDenied('unrecoverable', channel)
+            for page_no in pages:
+                offset = page_no % RECOVERY_GROUP_PAGES
+                page_bytes = recovered[offset]
+                if (hashlib.sha256(page_bytes).hexdigest()
+                        != norm['data_digests'][page_no]):
+                    raise RecoveryDenied('unrecoverable', channel)
+                start = page_no * PAGE_SIZE
+                repaired[start:start + PAGE_SIZE] = page_bytes
+
+        repaired = bytes(repaired)
+        if hashlib.sha256(repaired).hexdigest() != norm['digest']:
+            raise RecoveryDenied('unrecoverable', channel)
+
+        try:
+            policy.verify(channel, revision, repaired, stored_evidence)
+        except AdmissionDenied as exc:
+            raise RecoveryDenied('policy_rejected', channel) from exc
+
+        commit_db = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+        try:
+            commit_db.execute('BEGIN IMMEDIATE')
+            current = self._current_identity(commit_db, channel)
+            if current is None:
+                raise RecoveryDenied('stale_release', channel)
+            commit_revision, commit_data, commit_proofs = current
+            if (commit_revision != revision or len(commit_data) != size
+                    or hashlib.sha256(commit_data).hexdigest() != original_digest):
+                raise RecoveryDenied('stale_release', channel)
+            try:
+                commit_evidence = json.loads(commit_proofs)
+            except (TypeError, json.JSONDecodeError):
+                raise RecoveryDenied('stale_release', channel) from None
+            if commit_evidence != stored_evidence:
+                raise RecoveryDenied('stale_release', channel)
+            cursor = commit_db.execute(
+                'UPDATE active SET contents=? WHERE channel=?',
+                (repaired, channel))
+            if cursor.rowcount != 1:
+                raise RecoveryDenied('stale_release', channel)
+            commit_db.commit()
+        except BaseException:
+            try:
+                commit_db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            commit_db.close()
+        return revision, norm['digest']
 
     @staticmethod
     def _validate_batch_channels(channels):
